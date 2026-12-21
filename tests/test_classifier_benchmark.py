@@ -289,3 +289,10 @@ def test_training_sources_sage_java_cert_tar_member_and_dir_benchmark(tmp_path: 
     assert classify_challenge("Stream cipher", [_artifact("lfsr_cipher.c", "Text/source (.c)")]).primary_category == "crypto"
     assert classify_challenge("Pwn service", [_artifact("vuln", "ELF binary"), _artifact("nsjail.cfg", "ASCII/UTF-8 text")]).primary_category == "pwn"
     assert classify_challenge("Eval puzzle", [_artifact("chall.py", "Text/source (.py)"), _artifact("nsjail.cfg", "ASCII/UTF-8 text")]).primary_category == "misc"
+
+    # 6. Repeated-extension damping, nsjail+C -> pwn, and Verilog HDL -> rev
+    js_many = [_artifact(f"{i}.js", "Text/source (.js)") for i in range(6)]
+    wasm_cls = classify_challenge("Escape the wasm jail", js_many + [_artifact("sandbox.wasm", "WebAssembly")])
+    assert wasm_cls.scores["web"] < 10.0
+    assert classify_challenge("Overflow the note", [_artifact("chal.c", "Text/source (.c)"), _artifact("nsjail.cfg", "ASCII/UTF-8 text")]).primary_category == "pwn"
+    assert classify_challenge("Hardware circuit crackme", [_artifact("cipher.v", "Text/source (.v)")]).primary_category == "rev"

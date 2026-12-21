@@ -268,7 +268,7 @@ def decode_misc_puzzles(text: str, matcher: FlagMatcher, source: str) -> list[Fi
     # 3. QWERTY right-shifted letter keys probe (1 key right -> 1 key left recovery)
     qwerty_src = "wertyuiopsdfghjklxcvbnmWERTYUIOPSDFGHJKLXCVBNM"
     qwerty_dst = "qwertyuioasdfghjkzxcvbnQWERTYUIOASDFGHJKZXCVBN"
-    if len(text.strip()) <= 512 and (any(c in text for c in ("{", "}", "_")) or len(text.strip()) >= 12):
+    if not matcher.find_flags(text) and len(text.strip()) <= 512 and (any(c in text for c in ("{", "}", "_")) or len(text.strip()) >= 12):
         shifted = text.translate(str.maketrans(qwerty_src, qwerty_dst))
         q_flags = matcher.find_flags(shifted)
         if q_flags:

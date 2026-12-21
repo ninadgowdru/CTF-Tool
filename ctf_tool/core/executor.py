@@ -6,10 +6,12 @@ import gzip
 import lzma
 import os
 import re
+import struct
 import subprocess
 import sys
 import tarfile
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,8 @@ _CODE_NOISE_PREFIXES = frozenset(
         "html", "head", "meta", "link", "script", "title", "href", "src", "attr", "prop",
         "window", "document", "console", "object", "array", "string", "number", "boolean",
         "error", "match", "regex", "pattern", "template", "media", "keyframes", "page",
+        "try", "catch", "finally", "do", "eval", "throw", "new", "delete", "with", "yield",
+        "module", "namespace", "package", "trait", "impl",
     }
 )
 
@@ -127,6 +131,55 @@ def extract_safe_intermediate_artifacts(
                             extracted_files.append(dest)
                     continue
             except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError, ValueError):
+                pass
+            # Raw local-file-header fallback for malformed ZIPs (e.g. corrupt EOCD/central dir)
+            try:
+                if src.stat().st_size <= 48 * 1024 * 1024:
+                    raw_zip = src.read_bytes()
+                    pos = 0
+                    idx = 0
+                    while len(extracted_files) < max_files and total_bytes < max_total_bytes:
+                        pos = raw_zip.find(b"PK\x03\x04", pos)
+                        if pos < 0 or pos + 30 > len(raw_zip):
+                            break
+                        flags, method, _, _, _, comp_sz, _uncomp_sz, fn_len, ex_len = struct.unpack(
+                            "<HHHHIIIHH", raw_zip[pos + 6 : pos + 30]
+                        )
+                        data_start = pos + 30 + fn_len + ex_len
+                        if (flags & 0x1) or fn_len == 0 or fn_len > 512 or data_start > len(raw_zip):
+                            pos += 4
+                            continue
+                        member_name = raw_zip[pos + 30 : pos + 30 + fn_len].decode("utf-8", errors="replace")
+                        if member_name.endswith("/"):
+                            pos = data_start
+                            continue
+                        blob = b""
+                        try:
+                            if comp_sz > 0 and data_start + comp_sz <= len(raw_zip) and comp_sz <= 16 * 1024 * 1024:
+                                chunk = raw_zip[data_start : data_start + comp_sz]
+                                if method == 0:
+                                    blob = chunk
+                                elif method == 8:
+                                    blob = zlib.decompress(chunk, -zlib.MAX_WBITS)
+                            elif method == 8 and data_start < len(raw_zip):
+                                dec = zlib.decompressobj(-zlib.MAX_WBITS)
+                                blob = dec.decompress(
+                                    raw_zip[data_start : min(len(raw_zip), data_start + 8 * 1024 * 1024)],
+                                    8 * 1024 * 1024,
+                                )
+                        except zlib.error:
+                            blob = b""
+                        if 0 < len(blob) <= 16 * 1024 * 1024 and total_bytes + len(blob) <= max_total_bytes:
+                            sub_root.mkdir(parents=True, exist_ok=True)
+                            dest = _safe_target(sub_root, member_name or f"raw_member_{idx}.bin")
+                            if dest is not None and not dest.exists():
+                                dest.parent.mkdir(parents=True, exist_ok=True)
+                                dest.write_bytes(blob)
+                                total_bytes += len(blob)
+                                extracted_files.append(dest)
+                                idx += 1
+                        pos = data_start + (comp_sz if comp_sz > 0 and data_start + comp_sz <= len(raw_zip) else 4)
+            except OSError:
                 pass
 
         # 3. Single-file XZ or GZIP stream (e.g., main.exe.xz, win-exec-1.exe.xz)
@@ -247,7 +300,10 @@ def verify_flag_candidate(
 
     # Reject noisy classical transform hits on source/arbitrary strings containing syntax punctuation/spaces
     is_classical_transform = any(k in title_low for k in ("rot47", "railfence(", "reverse", "atbash", "caesar(", "affine("))
-    if is_classical_transform and not re.fullmatch(r"[A-Za-z0-9_!?\-.@#\$%^&*\+=]+", inner):
+    if is_classical_transform and (
+        not re.fullmatch(r"[A-Za-z0-9_!?\-.@]+", inner)
+        or (not flag_prefix and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,15}", prefix_part))
+    ):
         return {
             "flag": candidate,
             "verified": False,

@@ -7,7 +7,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-2EA44F)](#design-principles)
 [![Plugins](https://img.shields.io/badge/Plugins-7%20Built--in%20%2B%20Custom-F97316)](#plugin-capabilities)
-[![Tests](https://img.shields.io/badge/Tests-71%20Passing-2EA44F)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-72%20Passing-2EA44F)](#development--testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-EAB308)](LICENSE)
 
 [Quick Start](#quick-start) • [Architecture](#architecture) • [Plugins](#plugin-capabilities) • [CLI Reference](#cli-reference) • [Benchmark](#nyu_ctf_bench-evaluation) • [Extending](#extending-with-custom-plugins)
@@ -143,7 +143,7 @@ Every `analyze` invocation executes an iterative solving pipeline orchestrated b
 
 | Benchmark / Archive | Mode | Total | Classified Correctly | With Findings | Notes |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **`NYU_CTF_Bench` (`development`)** | `--split development` | 57 | **51 (89.5%)** | **56 (98.2%)** | `6/57` static auto-flags recovered |
+| **`NYU_CTF_Bench` (`development`)** | `--split development` | 57 | **51 (89.5%)** | **56 (98.2%)** | `7/57 (12.3%)` exact flags recovered |
 | **`sajjadium/ctf-archives` (`ImaginaryCTF 2024`)** | `--split directory` | 53 | **43 (81.1%)** | **53 (100.0%)** | Full category coverage incl. Sage/MP3/PE.xz |
 | **`sajjadium/ctf-archives` (`picoCTF`)** | `--split directory` | 37 | **30 (81.1%)** | **36 (97.3%)** | Auto-solves `miniRSA`, `VaultDoor*`, `caesar`, `13` |
 | **`cryptohack/ctf_archive`** | Offline scan | 75 | **73 (97.3% Crypto/Auth)** | **72 (96.0%)** | Covers `.sage` ECC, LLL/Lattice, GM, AES modes |
@@ -222,7 +222,7 @@ Evaluated offline (`allow_network=False`, zero `test`-split leakage, without rea
 | **Top-3 Classification Accuracy** | **55 / 57 (96.5%)** | **15 / 15 (100.0%)** |
 | **Exact Flag Recovery (Verified)** | **7 / 57 (12.3%)** | **4 / 15 (26.7%)** |
 | **Challenges with Actionable Findings** | **56 / 57 (98.2%)** | **15 / 15 (100.0%)** |
-| **Median / p95 Solve Time** | `207.8 ms / 4088.5 ms` | `185.2 ms / 1383.5 ms` |
+| **Median / p95 Solve Time** | `290.9 ms / 4866.5 ms` | `185.2 ms / 1383.5 ms` |
 
 <details>
 <summary><strong>Per-Category Breakdown (`development` split)</strong></summary>
@@ -246,7 +246,7 @@ Evaluated offline (`allow_network=False`, zero `test`-split leakage, without rea
 | **`sajjadium/ctf-archives` (`ImaginaryCTF 2024`)** | `--split directory` | 53 | **43 (81.1%)** | **53 (100.0%)** | Full category coverage incl. Sage/MP3/PE.xz |
 | **`sajjadium/ctf-archives` (`picoCTF`)** | `--split directory` | 37 | **30 (81.1%)** | **36 (97.3%)** | Auto-solves `miniRSA`, `VaultDoor*`, `caesar`, `13` |
 | **`cryptohack/ctf_archive`** | Offline scan | 75 | **73 (97.3% Crypto/Auth)** | **72 (96.0%)** | Covers `.sage` ECC, LLL/Lattice, GM, AES modes |
-| **`WolvSec/WolvCTF-2025-Challenges-Public`** | `--split directory` | 34 | **20 (58.8%, Top-3: 28/34)** | **34 (100.0%)** | KeePass `.kdbx`, LFSR C headers, OSINT `3/3`, Web `4/4` |
+| **`WolvSec/WolvCTF-2025-Challenges-Public`** | `--split directory` | 34 | **26 (76.5%, Top-3: 31/34)** | **34 (100.0%)** | Crypto `5/5`, OSINT `3/3`, Pwn `7/7`, Web `4/4` |
 | **`0x4m4/BloodCodeCTF`** | `--split directory` | 22 | **12 (54.5%, Top-3: 15/22)** | **22 (100.0%)** | Web `5/5`, Forensics `5/5`, PyJail + Dockerfile support |
 
 ---
@@ -320,7 +320,7 @@ CTF-Tool/
 │       ├── rev.py                       # Native/Intel HEX/bytecode/APK analyzers & rodata decoders
 │       ├── rev_solvers.py               # AST/AC-3 flag-checker solver, packed-int & Z3/Ghidra/angr
 │       └── web.py                       # JWT, HTTP transcript audit, static SAST rules, passive GET
-└── tests/                               # 71 unit & end-to-end pytest tests
+└── tests/                               # 72 unit & end-to-end pytest tests
 ```
 
 ---
@@ -331,7 +331,7 @@ CTF-Tool/
 uv run --with pytest pytest -v
 ```
 
-Latest verified test run: `71 passed in 2.68s`.
+Latest verified test run: `72 passed in 3.46s`.
 
 ---
 

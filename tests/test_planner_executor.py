@@ -138,3 +138,49 @@ def test_optional_llm_provider_interface_and_blind_guard() -> None:
     assert mock.calls == 2
     assert any(h["plugin_name"] == "llm_advisory" for h in rep.strategy)
     assert "LLM summary: Solved cleanly" in rep.explanation
+
+
+def test_malformed_zip_peeling_code_noise_and_post_peel_classification(tmp_path: Path) -> None:
+    import base64
+    import io
+    import tarfile
+    import zipfile
+
+    # 1. Malformed ZIP (truncated central directory) still peels inner file for iteration 2
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("secret.txt", base64.b64encode(b"flag{malformed_zip_peeled_ok}").decode())
+    valid_zip = buf.getvalue()
+    eocd_idx = valid_zip.rfind(b"PK\x05\x06")
+    broken_zip = tmp_path / "evidence.zip"
+    broken_zip.write_bytes(valid_zip[: eocd_idx - 10] + b"\x00" * 10)
+
+    reg = PluginRegistry()
+    reg.load_builtin_plugins()
+    from ctf_tool.core.flag import FlagMatcher
+    from ctf_tool.core.triage import triage_file
+
+    z_art, _ = triage_file(broken_zip, FlagMatcher())
+    rep = execute_pipeline(ChallengeContext(text="broken archive", artifacts=[z_art]), reg)
+    assert any(v["flag"] == "flag{malformed_zip_peeled_ok}" and v["verified"] for v in rep.verified_flags)
+
+    # 2. Code noise & ROT47 punctuation rejections + misc QWERTY suppression when flag exists
+    from ctf_tool.core.executor import verify_flag_candidate
+    from ctf_tool.core.models import Finding
+    from ctf_tool.plugins.misc import decode_misc_puzzles
+
+    v_try = verify_flag_candidate('try{r.doScroll("left")}', None, Finding("regex", "t", "d", flag_candidate='try{r.doScroll("left")}'))
+    assert not v_try["verified"]
+    v_rot = verify_flag_candidate("6lQwxvw{xvw%0}", None, Finding("misc", "rot47 transform", "d", flag_candidate="6lQwxvw{xvw%0}"))
+    assert not v_rot["verified"]
+    assert decode_misc_puzzles("Pure poem with CSAW{REAL_FLAG}", FlagMatcher(), "poem.txt") == []
+
+    # 3. Tar containing an ELF peels into iteration 2 and updates final classification to rev/pwn
+    elf_file = tmp_path / "chall_bin"
+    elf_file.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 64)
+    tar_path = tmp_path / "dist.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        tf.add(elf_file, arcname="chall_bin")
+    t_art, _ = triage_file(tar_path, FlagMatcher())
+    tar_rep = execute_pipeline(ChallengeContext(text="Analyze dist", artifacts=[t_art]), reg)
+    assert tar_rep.classification["primary_category"] in {"rev", "pwn"}

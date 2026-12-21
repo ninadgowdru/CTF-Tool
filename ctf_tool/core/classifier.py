@@ -104,6 +104,7 @@ def classify_challenge(
         any(tok in a.magic_type.lower() for tok in ("elf", "pe/", "mach-o"))
         for a in artifacts
     )
+    has_c_src = any(a.path.suffix.lower() in {".c", ".cpp"} for a in artifacts)
     if url:
         low_url = url.lower()
         if low_url.startswith(("http://", "https://")):
@@ -125,6 +126,18 @@ def classify_challenge(
         for a in artifacts
     )
 
+    seen_tags: dict[str, int] = {}
+
+    def _add(cat: str, pts: float, tag: str) -> None:
+        count = seen_tags.get(tag, 0)
+        seen_tags[tag] = count + 1
+        if count == 0:
+            scores[cat] += pts
+            signals.append(tag)
+        elif count == 1:
+            # Damp repeated same-extension/type artifacts so 5x .js or 3x .py don't dominate
+            scores[cat] += min(0.5, pts * 0.25)
+
     for art in artifacts:
         m = art.magic_type.lower()
         sfx = art.path.suffix.lower()
@@ -132,87 +145,66 @@ def classify_challenge(
         is_text_like = "text" in m or "ascii" in m
 
         if any(t in m for t in ("pcap", "sqlite", "keepass", "disk/filesystem", "matroska", "mp4/", "avi video", "pdf document")):
-            scores["forensics"] += 4.0
-            signals.append(f"file:{art.magic_type}->forensics")
+            _add("forensics", 4.0, f"file:{art.magic_type}->forensics")
         elif any(t in m for t in ("png", "wav", "gif", "bmp", "mp3", "flac", "ogg", "beos resource")):
-            scores["forensics"] += 3.5
-            signals.append(f"file:{art.magic_type}->forensics")
+            _add("forensics", 3.5, f"file:{art.magic_type}->forensics")
         elif "jpeg" in m or "tiff" in m or "webp" in m:
             if has_non_media_code:
-                scores["forensics"] += 1.5
-                scores["osint"] += 1.0
+                _add("forensics", 1.5, f"file:{art.magic_type}->forensics")
+                _add("osint", 1.0, f"file:{art.magic_type}->osint")
             else:
-                scores["forensics"] += 3.0
-                scores["osint"] += 2.0
-            signals.append(f"file:{art.magic_type}->forensics/osint")
+                _add("forensics", 3.0, f"file:{art.magic_type}->forensics")
+                _add("osint", 2.0, f"file:{art.magic_type}->osint")
         elif "intel hex" in m:
-            scores["rev"] += 4.0
-            signals.append("file:intel_hex->rev")
+            _add("rev", 4.0, "file:intel_hex->rev")
         elif "elf" in m or "pe/" in m or "mach-o" in m:
-            scores["rev"] += 3.0
-            scores["pwn"] += 2.5
-            signals.append(f"file:{art.magic_type}->rev/pwn")
+            _add("rev", 3.0, f"file:{art.magic_type}->rev")
+            _add("pwn", 2.5, f"file:{art.magic_type}->pwn")
         elif any(t in m for t in ("python bytecode", "java .class", "webassembly", "android dex", "lua", "hermes", "godot")):
-            scores["rev"] += 4.0
-            signals.append(f"file:{art.magic_type}->rev")
-        elif sfx in {".apk", ".jar", ".class", ".dex", ".java", ".s", ".asm", ".pyc", ".wasm", ".luac", ".pck"}:
-            scores["rev"] += 3.5
-            signals.append(f"ext:{sfx}->rev")
+            _add("rev", 4.0, f"file:{art.magic_type}->rev")
+        elif sfx in {".apk", ".jar", ".class", ".dex", ".java", ".s", ".asm", ".pyc", ".wasm", ".luac", ".pck", ".v", ".sv", ".vhd", ".vhdl"}:
+            _add("rev", 4.0 if sfx in {".v", ".sv", ".vhd", ".vhdl"} else 3.5, f"ext:{sfx}->rev")
         elif sfx in {".php", ".js", ".ts", ".jsx", ".tsx", ".css", ".scss"}:
-            scores["web"] += 3.0
-            signals.append(f"ext:{sfx}->web")
+            _add("web", 3.0, f"ext:{sfx}->web")
         elif sfx in {".html", ".htm"}:
-            scores["web"] += 1.5
-            signals.append(f"ext:{sfx}->web")
+            _add("web", 1.5, f"ext:{sfx}->web")
         elif sfx in {".c", ".cpp", ".h"}:
             if any(tok in stem_low for tok in ("lfsr", "cipher", "caesar", "crypto", "biginteger")):
-                scores["crypto"] += 3.5
-                signals.append(f"stem:{stem_low}->crypto")
+                _add("crypto", 3.5, f"stem:{stem_low}->crypto")
             else:
-                scores["pwn"] += 3.0 if has_native_bin else 2.5
-                scores["rev"] += 1.5
-                signals.append(f"ext:{sfx}->pwn/rev")
+                _add("pwn", 3.0 if has_native_bin else 2.5, f"ext:{sfx}->pwn")
+                _add("rev", 1.5, f"ext:{sfx}->rev")
         elif sfx == ".sage":
-            scores["crypto"] += 4.0
-            signals.append("ext:.sage->crypto")
+            _add("crypto", 4.0, "ext:.sage->crypto")
         elif sfx == ".py":
-            scores["crypto"] += 2.0
-            scores["web"] += 1.0
-            signals.append(f"ext:{sfx}->crypto")
+            _add("crypto", 2.0, "ext:.py->crypto")
+            _add("web", 1.0, "ext:.py->web")
         elif sfx in {".eml"}:
-            scores["osint"] += 3.5
-            signals.append("ext:.eml->osint")
+            _add("osint", 3.5, "ext:.eml->osint")
 
         if any(tok in art.path.name.lower() for tok in ("libc.so", "ld-2.", "ld-linux")) or art.path.name == ".init":
-            scores["pwn"] += 3.5
-            signals.append("pwn_env_bundle->pwn")
+            _add("pwn", 3.5, "pwn_env_bundle->pwn")
 
         if sfx in {".pcap", ".pcapng", ".cap", ".img", ".dd", ".raw", ".vmdk", ".mem", ".vmem", ".dmp", ".rdef"}:
-            scores["forensics"] += 3.5
-            signals.append(f"ext:{sfx}->forensics")
+            _add("forensics", 3.5, f"ext:{sfx}->forensics")
         elif not is_text_like and sfx in {".mp4", ".avi", ".mkv", ".mov", ".pdf"}:
-            scores["forensics"] += 3.5
-            signals.append(f"media:{sfx}->forensics")
+            _add("forensics", 3.5, f"media:{sfx}->forensics")
         elif not is_text_like and m == "binary/unknown data" and sfx and sfx not in {".bin", ".dat", ".enc", ".stfu"}:
-            scores["rev"] += 2.5
-            signals.append(f"custom_bin:{sfx}->rev")
+            _add("rev", 2.5, f"custom_bin:{sfx}->rev")
         elif is_text_like and art.strings_preview and re.fullmatch(r"[A-Za-z0-9+/=_-]{32,}", art.strings_preview[0]):
-            scores["crypto"] += 3.5
-            signals.append("b64_text->crypto")
+            _add("crypto", 3.5, "b64_text->crypto")
 
         if any(tok in stem_low for tok in ("lfsr", "cipher", "caesar", "rsa", "aes", "ecdsa", "elgamal")):
-            scores["crypto"] += 2.5
-            signals.append(f"name:{stem_low}->crypto")
+            _add("crypto", 2.5, f"name:{stem_low}->crypto")
+        if any(tok in stem_low for tok in ("obfusc", "deobfusc", "crackme")):
+            _add("rev", 3.0, f"name:{stem_low}->rev")
         if "nsjail" in art.path.name.lower() or "jail" in art.path.name.lower():
-            if has_native_bin:
-                scores["pwn"] += 3.0
-                signals.append("nsjail+bin->pwn")
+            if has_native_bin or (has_c_src and "nsjail" in art.path.name.lower()):
+                _add("pwn", 3.5, "nsjail+bin_or_c->pwn")
             else:
-                scores["misc"] += 4.0
-                signals.append("name:jail->misc")
+                _add("misc", 4.0, "name:jail->misc")
         if ".exe." in art.path.name.lower() or sfx == ".exe":
-            scores["rev"] += 3.5
-            signals.append("ext:.exe->rev")
+            _add("rev", 3.5, "ext:.exe->rev")
 
         if "archive_error" in art.metadata:
             scores["forensics"] += 4.0

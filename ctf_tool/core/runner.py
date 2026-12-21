@@ -125,6 +125,7 @@ def execute_pipeline(
     # Iteration 1: run planned solver hypotheses
     results = _run_plugin_list(plugins_by_name, [h.plugin_name for h in strategy.hypotheses], ctx)
     iterations = 1
+    all_artifacts = list(ctx.artifacts)
 
     # Iteration 2: iterative artifact peeling for nested archives / compressed executables / .git bundles
     if max_iterations >= 2 and strategy.peel_archives:
@@ -154,6 +155,7 @@ def execute_pipeline(
                     except OSError:
                         continue
 
+                all_artifacts.extend(peeled_ctx.artifacts)
                 peeled_cls = classify_challenge(peeled_ctx.text, peeled_ctx.artifacts, peeled_ctx.url)
                 peeled_plan = plan_strategy(peeled_ctx, peeled_cls, candidate_plugins)
                 results_by_name = {r.plugin_name: r for r in results}
@@ -222,11 +224,13 @@ def execute_pipeline(
         for card in matched_cards
     ]
 
+    # Re-classify using full discovered artifact set (original + peeled inner files)
+    final_cls = classify_challenge(ctx.text, all_artifacts, ctx.url) if iterations >= 2 else cls_res
     classification = {
-        "primary_category": cls_res.primary_category,
-        "top_categories": cls_res.top_categories,
-        "scores": cls_res.scores,
-        "signals": cls_res.signals,
+        "primary_category": final_cls.primary_category,
+        "top_categories": final_cls.top_categories,
+        "scores": final_cls.scores,
+        "signals": final_cls.signals,
     }
 
     explanation = build_solution_explanation(
