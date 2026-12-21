@@ -171,6 +171,36 @@ def _try_url(s: str) -> str | None:
     return None
 
 
+def _try_baconian(s: str) -> str | None:
+    bits = "".join(ch.upper() for ch in s if ch.upper() in ("A", "B"))
+    if len(bits) < 20 or len(bits) % 5 != 0:
+        return None
+    if not set(s.strip().upper()) <= {"A", "B", " ", "\n", "\t"}:
+        return None
+    alpha = "ABCDEFGHIKLMNOPQRSTUWXYZ"  # classic 24-letter or 26-letter
+    out: list[str] = []
+    for i in range(0, len(bits), 5):
+        idx = int(bits[i : i + 5].replace("A", "0").replace("B", "1"), 2)
+        if idx < 26:
+            out.append(chr(65 + idx))
+        else:
+            return None
+    res = "".join(out)
+    return res if len(res) >= 4 else None
+
+
+def _try_polybius(s: str) -> str | None:
+    digits = re.sub(r"[\s,-]+", "", s.strip())
+    if len(digits) < 8 or len(digits) % 2 != 0 or not set(digits) <= {"1", "2", "3", "4", "5"}:
+        return None
+    grid = "ABCDEFGHIKLMNOPQRSTUVWXYZ"
+    out: list[str] = []
+    for i in range(0, len(digits), 2):
+        r, c = int(digits[i]) - 1, int(digits[i + 1]) - 1
+        out.append(grid[r * 5 + c])
+    return "".join(out)
+
+
 def _try_base64_inflate(s: str) -> str | None:
     compact = "".join(s.split())
     if len(compact) < 8 or not re.fullmatch(r"[A-Za-z0-9+/=_-]+", compact):
@@ -332,6 +362,8 @@ def decode_pipeline(
         ("decimal", _try_decimal_ascii),
         ("octal", _try_octal_ascii),
         ("morse", _try_morse),
+        ("baconian", _try_baconian),
+        ("polybius", _try_polybius),
         ("url", _try_url),
     )
 
@@ -1275,6 +1307,90 @@ def detect_ecb_blocks(blob: str, source: str) -> list[Finding]:
     return findings
 
 
+def identify_hashes(blob: str, source: str) -> list[Finding]:
+    """Identify hash algorithms (MD5/SHA1/SHA256/SHA512/bcrypt/Argon2) and length-extension risks."""
+    findings: list[Finding] = []
+    hash_specs = (
+        ("MD5 / NTLM (128-bit)", re.compile(r"\b[0-9a-fA-F]{32}\b")),
+        ("SHA-1 (160-bit)", re.compile(r"\b[0-9a-fA-F]{40}\b")),
+        ("SHA-256 (256-bit)", re.compile(r"\b[0-9a-fA-F]{64}\b")),
+        ("SHA-512 (512-bit)", re.compile(r"\b[0-9a-fA-F]{128}\b")),
+        ("bcrypt", re.compile(r"\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}")),
+        ("Argon2", re.compile(r"\$argon2(?:id|i|d)\$[^\s]+")),
+        ("Unix crypt ($1/$5/$6)", re.compile(r"\$(?:1|5|6)\$[^\s:]+")),
+    )
+    found_summary: list[str] = []
+    for label, pat in hash_specs:
+        matches = pat.findall(blob)
+        if matches:
+            # Skip raw SHA/MD5 if it looks like a pure RSA hex variable line
+            if "128-bit" in label or "160-bit" in label or "256-bit" in label or "512-bit" in label:
+                clean_hits = [m for m in matches if not re.search(rf"\b[necpq]\s*[:=]\s*0x{m}", blob, re.I)]
+            else:
+                clean_hits = matches
+            if clean_hits:
+                found_summary.append(f"{label}: {clean_hits[0][:24]}... ({len(clean_hits)}x)")
+
+    if found_summary:
+        findings.append(
+            Finding(
+                plugin="crypto",
+                title="Hash format identification",
+                detail=f"[{source}] " + " | ".join(found_summary[:5]),
+                confidence="info",
+            )
+        )
+
+    if re.search(r"(?:md5|sha1|sha256)\s*\(\s*(?:secret|key|salt)\s*\+", blob, re.IGNORECASE):
+        findings.append(
+            Finding(
+                plugin="crypto",
+                title="Merkle-Damgard secret-prefix MAC pattern (length-extension risk)",
+                detail=f"[{source}] `H(secret + msg)` is vulnerable to hash length extension; use `hmac` instead.",
+                confidence="medium",
+            )
+        )
+    return findings
+
+
+def audit_aes_mistakes(blob: str, source: str) -> list[Finding]:
+    """Detect AES implementation flaws: ECB mode, hardcoded/zero IVs, static CTR/GCM nonces, and reused IV prefixes."""
+    findings: list[Finding] = []
+    if re.search(r"AES\.MODE_ECB|createCipheriv\([^)]*ecb", blob, re.IGNORECASE):
+        findings.append(
+            Finding(
+                plugin="crypto",
+                title="AES-ECB mode detected in source",
+                detail=f"[{source}] ECB mode leaks identical plaintext blocks; use AES-GCM or authenticated CBC with random IV.",
+                confidence="high",
+            )
+        )
+    if re.search(r"AES\.new\([^)]*(?:MODE_CBC|MODE_CTR|MODE_GCM)[^)]*(?:b['\"]\\x00['\"]\s*\*|nonce\s*=\s*b['\"]|iv\s*=\s*b['\"])", blob):
+        findings.append(
+            Finding(
+                plugin="crypto",
+                title="Static / hardcoded AES IV or nonce detected",
+                detail=f"[{source}] Reusing an IV/nonce in CBC/CTR/GCM compromises confidentiality and tag integrity.",
+                confidence="high",
+            )
+        )
+
+    # Check multiple hex ciphertexts for shared 16-byte IV prefix
+    hex_cts = [line.strip() for line in blob.splitlines() if len(line.strip()) >= 64 and len(line.strip()) % 32 == 0 and re.fullmatch(r"[0-9a-fA-F]+", line.strip())]
+    if len(hex_cts) >= 2:
+        prefixes = [ct[:32].lower() for ct in hex_cts]
+        if len(prefixes) > len(set(prefixes)):
+            findings.append(
+                Finding(
+                    plugin="crypto",
+                    title="Reused 16-byte leading IV/nonce across ciphertexts",
+                    detail=f"[{source}] Multiple ciphertexts share the same first 16 bytes ({prefixes[0]}).",
+                    confidence="medium",
+                )
+            )
+    return findings
+
+
 class CryptoPlugin(BasePlugin):
     """Decodes layered encodings, Vigenere/XOR, LCG/ECDSA flaws, ECB blocks, and hardened RSA/Rabin."""
 
@@ -1353,12 +1469,14 @@ class CryptoPlugin(BasePlugin):
                         xor_hits.extend(crib_xor_prefix(raw_hex, ctx.flag_prefix, matcher))
                     findings.extend(xor_hits)
 
-            # 3. Vigenere, RSA/Rabin, LCG, ECDSA, and ECB checks
+            # 3. Vigenere, RSA/Rabin, LCG, ECDSA, ECB, Hash & AES flaw checks
             findings.extend(solve_vigenere(blob, matcher))
             findings.extend(solve_rsa_text(blob, matcher, allow_network=ctx.allow_network))
             findings.extend(solve_lcg_text(blob))
             findings.extend(solve_ecdsa_nonce_reuse(blob))
             findings.extend(detect_ecb_blocks(blob, source))
+            findings.extend(identify_hashes(blob, source))
+            findings.extend(audit_aes_mistakes(blob, source))
 
         return PluginResult(
             plugin_name=self.name,

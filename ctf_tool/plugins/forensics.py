@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import re
+import sqlite3
 import struct
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -13,6 +16,24 @@ from ctf_tool.plugins.base import BasePlugin
 
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _ASCII_RUN_RE = re.compile(rb"[\x20-\x7e]{5,}")
+
+_USB_HID_NORMAL = {
+    0x04: "a", 0x05: "b", 0x06: "c", 0x07: "d", 0x08: "e", 0x09: "f",
+    0x0A: "g", 0x0B: "h", 0x0C: "i", 0x0D: "j", 0x0E: "k", 0x0F: "l",
+    0x10: "m", 0x11: "n", 0x12: "o", 0x13: "p", 0x14: "q", 0x15: "r",
+    0x16: "s", 0x17: "t", 0x18: "u", 0x19: "v", 0x1A: "w", 0x1B: "x",
+    0x1C: "y", 0x1D: "z", 0x1E: "1", 0x1F: "2", 0x20: "3", 0x21: "4",
+    0x22: "5", 0x23: "6", 0x24: "7", 0x25: "8", 0x26: "9", 0x27: "0",
+    0x2C: " ", 0x2D: "-", 0x2E: "=", 0x2F: "[", 0x30: "]", 0x31: "\\",
+    0x33: ";", 0x34: "'", 0x36: ",", 0x37: ".", 0x38: "/",
+}
+
+_USB_HID_SHIFT = {
+    0x1E: "!", 0x1F: "@", 0x20: "#", 0x21: "$", 0x22: "%", 0x23: "^",
+    0x24: "&", 0x25: "*", 0x26: "(", 0x27: ")", 0x2D: "_", 0x2E: "+",
+    0x2F: "{", 0x30: "}", 0x31: "|", 0x33: ":", 0x34: '"', 0x36: "<",
+    0x37: ">", 0x38: "?",
+}
 
 
 def _paeth(a: int, b: int, c: int) -> int:
@@ -200,8 +221,173 @@ def inspect_png(path: Path, matcher: FlagMatcher) -> list[Finding]:
     return findings
 
 
+def _parse_dns_qname(udp_payload: bytes) -> str | None:
+    if len(udp_payload) < 17:
+        return None
+    flags = struct.unpack(">H", udp_payload[2:4])[0]
+    qdcount = struct.unpack(">H", udp_payload[4:6])[0]
+    if (flags & 0x8000) != 0 or qdcount == 0 or qdcount > 4:
+        return None
+    pos = 12
+    labels: list[str] = []
+    while pos < len(udp_payload):
+        ln = udp_payload[pos]
+        pos += 1
+        if ln == 0:
+            break
+        if ln > 63 or pos + ln > len(udp_payload):
+            return None
+        labels.append(udp_payload[pos : pos + ln].decode("ascii", errors="ignore"))
+        pos += ln
+    return ".".join(labels) if labels else None
+
+
+def _analyze_packet_stream(
+    packets: list[bytes],
+    linktype: int,
+    path: Path,
+    matcher: FlagMatcher,
+    label: str,
+) -> list[Finding]:
+    """Extract flags, DNS exfil queries, ICMP payloads, HTTP snippets, and USB HID keystrokes."""
+    ascii_snippets: list[str] = []
+    flags_seen: list[str] = []
+    dns_queries: list[str] = []
+    icmp_chunks: list[bytes] = []
+    hid_chars: list[str] = []
+
+    for pkt in packets:
+        for flag in matcher.find_flags_bytes(pkt):
+            if flag not in flags_seen:
+                flags_seen.append(flag)
+
+        for m in _ASCII_RUN_RE.finditer(pkt):
+            s = m.group(0).decode("ascii", errors="ignore")
+            if any(k in s for k in ("HTTP/", "GET ", "POST ", "flag", "CTF", "Host:", "User-Agent:")):
+                if s not in ascii_snippets and len(ascii_snippets) < 15:
+                    ascii_snippets.append(s[:140])
+
+        # Ethernet (1) -> IPv4 (0x0800) -> ICMP(1) / UDP(17)
+        if linktype == 1 and len(pkt) >= 34 and pkt[12:14] == b"\x08\x00":
+            ihl = (pkt[14] & 0x0F) * 4
+            proto = pkt[23]
+            ip_off = 14 + ihl
+            if proto == 1 and ip_off + 8 < len(pkt):  # ICMP Echo
+                if pkt[ip_off] in (0, 8):
+                    icmp_chunks.append(pkt[ip_off + 8 :])
+            elif proto == 17 and ip_off + 8 < len(pkt):  # UDP
+                sport, dport = struct.unpack(">HH", pkt[ip_off : ip_off + 4])
+                if dport == 53 or sport == 53:
+                    qname = _parse_dns_qname(pkt[ip_off + 8 :])
+                    if qname and qname not in dns_queries and len(dns_queries) < 60:
+                        dns_queries.append(qname)
+
+        # USB HID 8-byte keyboard report (USBPcap / Linux USB linktypes or 27/64-byte URB + 8-byte HID)
+        if linktype in (189, 220, 249) and len(pkt) >= 8:
+            rep = pkt[-8:]
+            mod, resv, kc = rep[0], rep[1], rep[2]
+            if resv == 0 and kc in _USB_HID_NORMAL:
+                ch = _USB_HID_SHIFT.get(kc, _USB_HID_NORMAL[kc]) if (mod & 0x22) else _USB_HID_NORMAL[kc]
+                hid_chars.append(ch.upper() if ("a" <= ch <= "z" and (mod & 0x22)) else ch)
+
+    findings: list[Finding] = [
+        Finding(
+            plugin="forensics",
+            title=f"{label} packet summary",
+            detail=f"Parsed {len(packets)} packets from {path.name}",
+            confidence="info",
+            artifact_path=str(path),
+            data={"packet_count": len(packets), "linktype": linktype},
+        )
+    ]
+
+    for flag in flags_seen:
+        findings.append(
+            Finding(
+                plugin="forensics",
+                title=f"Flag found in {label} packet payload",
+                detail=f"Found `{flag}` in {path.name}",
+                confidence="high",
+                flag_candidate=flag,
+                artifact_path=str(path),
+            )
+        )
+
+    if dns_queries:
+        # Check if leftmost DNS labels form hex-encoded data
+        left_labels = [q.split(".", 1)[0] for q in dns_queries]
+        hex_joined = "".join(lbl for lbl in left_labels if re.fullmatch(r"[0-9a-fA-F]{2,63}", lbl))
+        if len(hex_joined) >= 8 and len(hex_joined) % 2 == 0:
+            try:
+                decoded = bytes.fromhex(hex_joined).decode("utf-8", errors="ignore")
+                d_flags = matcher.find_flags(decoded)
+                findings.append(
+                    Finding(
+                        plugin="forensics",
+                        title="DNS hex subdomain exfiltration decoded",
+                        detail=f"{path.name}: {decoded[:180]}",
+                        confidence="high" if d_flags else "medium",
+                        flag_candidate=d_flags[0] if d_flags else None,
+                        artifact_path=str(path),
+                    )
+                )
+            except ValueError:
+                pass
+        findings.append(
+            Finding(
+                plugin="forensics",
+                title="DNS queries extracted",
+                detail=", ".join(dns_queries[:8]),
+                confidence="info",
+                artifact_path=str(path),
+                data={"dns_queries": dns_queries},
+            )
+        )
+
+    if icmp_chunks:
+        joined_icmp = b"".join(icmp_chunks)
+        for flag in matcher.find_flags_bytes(joined_icmp):
+            if flag not in flags_seen:
+                findings.append(
+                    Finding(
+                        plugin="forensics",
+                        title="Flag reconstructed from ICMP Echo stream",
+                        detail=f"Found `{flag}` in {path.name}",
+                        confidence="high",
+                        flag_candidate=flag,
+                        artifact_path=str(path),
+                    )
+                )
+
+    if len(hid_chars) >= 4:
+        typed = "".join(hid_chars)
+        h_flags = matcher.find_flags(typed)
+        findings.append(
+            Finding(
+                plugin="forensics",
+                title="USB HID keyboard keystrokes decoded",
+                detail=f"{path.name}: {typed[:180]}",
+                confidence="high" if h_flags else "medium",
+                flag_candidate=h_flags[0] if h_flags else None,
+                artifact_path=str(path),
+            )
+        )
+
+    if ascii_snippets:
+        findings.append(
+            Finding(
+                plugin="forensics",
+                title=f"Interesting {label} ASCII payloads",
+                detail=" | ".join(ascii_snippets[:6]),
+                confidence="low",
+                artifact_path=str(path),
+            )
+        )
+    return findings
+
+
 def inspect_pcap(path: Path, matcher: FlagMatcher) -> list[Finding]:
-    """Parse classic PCAP packet payloads and search for ASCII streams/flags."""
+    """Parse classic PCAP packet payloads (Ethernet, DNS, ICMP, HTTP, USB HID)."""
     data = path.read_bytes()
     if len(data) < 24:
         return []
@@ -214,62 +400,17 @@ def inspect_pcap(path: Path, matcher: FlagMatcher) -> list[Finding]:
     else:
         return []
 
+    linktype = struct.unpack(f"{endian}I", data[20:24])[0]
     pos = 24
-    pkt_count = 0
-    ascii_snippets: list[str] = []
-    flags_seen: list[str] = []
-
+    packets: list[bytes] = []
     while pos + 16 <= len(data):
         _, _, incl_len, _ = struct.unpack(f"{endian}IIII", data[pos : pos + 16])
         pos += 16
         if incl_len > 65535 * 4 or pos + incl_len > len(data):
             break
-        payload = data[pos : pos + incl_len]
+        packets.append(data[pos : pos + incl_len])
         pos += incl_len
-        pkt_count += 1
-
-        for flag in matcher.find_flags_bytes(payload):
-            if flag not in flags_seen:
-                flags_seen.append(flag)
-
-        for m in _ASCII_RUN_RE.finditer(payload):
-            s = m.group(0).decode("ascii", errors="ignore")
-            if any(k in s for k in ("HTTP/", "GET ", "POST ", "flag", "CTF", "Host:", "User-Agent:")):
-                if s not in ascii_snippets and len(ascii_snippets) < 15:
-                    ascii_snippets.append(s[:140])
-
-    findings: list[Finding] = [
-        Finding(
-            plugin="forensics",
-            title="PCAP packet summary",
-            detail=f"Parsed {pkt_count} packets from {path.name}",
-            confidence="info",
-            artifact_path=str(path),
-            data={"packet_count": pkt_count},
-        )
-    ]
-    for flag in flags_seen:
-        findings.append(
-            Finding(
-                plugin="forensics",
-                title="Flag found in PCAP packet payload",
-                detail=f"Found `{flag}` in {path.name}",
-                confidence="high",
-                flag_candidate=flag,
-                artifact_path=str(path),
-            )
-        )
-    if ascii_snippets:
-        findings.append(
-            Finding(
-                plugin="forensics",
-                title="Interesting PCAP ASCII payloads",
-                detail=" | ".join(ascii_snippets[:6]),
-                confidence="low",
-                artifact_path=str(path),
-            )
-        )
-    return findings
+    return _analyze_packet_stream(packets, linktype, path, matcher, "PCAP")
 
 
 def inspect_eof_trailing(path: Path, artifact: FileArtifact, matcher: FlagMatcher) -> list[Finding]:
@@ -418,14 +559,13 @@ def inspect_gif(path: Path, matcher: FlagMatcher) -> list[Finding]:
 
 
 def inspect_pcapng(path: Path, matcher: FlagMatcher) -> list[Finding]:
-    """Parse PCAPNG blocks (Enhanced Packet Blocks) for flags and ASCII payloads."""
+    """Parse PCAPNG blocks (Interface Description + Enhanced Packet Blocks)."""
     data = path.read_bytes()
     if len(data) < 28 or data[:4] != b"\x0a\x0d\x0d\x0a":
         return []
     pos = 0
-    pkt_count = 0
-    flags_seen: list[str] = []
-    snippets: list[str] = []
+    linktype = 1
+    packets: list[bytes] = []
 
     while pos + 12 <= len(data):
         btype, blen = struct.unpack("<II", data[pos : pos + 8])
@@ -433,46 +573,222 @@ def inspect_pcapng(path: Path, matcher: FlagMatcher) -> list[Finding]:
             break
         body = data[pos + 8 : pos + blen - 4]
         pos += blen
-        if btype == 0x00000006 and len(body) >= 20:  # Enhanced Packet Block
+        if btype == 0x00000001 and len(body) >= 2:  # Interface Description Block
+            linktype = struct.unpack("<H", body[:2])[0]
+        elif btype == 0x00000006 and len(body) >= 20:  # Enhanced Packet Block
             cap_len = struct.unpack("<I", body[12:16])[0]
-            pkt_data = body[20 : 20 + min(cap_len, len(body) - 20)]
-            pkt_count += 1
-            for flag in matcher.find_flags_bytes(pkt_data):
-                if flag not in flags_seen:
-                    flags_seen.append(flag)
-            for m in _ASCII_RUN_RE.finditer(pkt_data):
-                s = m.group(0).decode("ascii", errors="ignore")
-                if any(k in s for k in ("HTTP/", "GET ", "POST ", "flag", "CTF", "Host:")):
-                    if s not in snippets and len(snippets) < 12:
-                        snippets.append(s[:140])
+            packets.append(body[20 : 20 + min(cap_len, len(body) - 20)])
 
-    findings: list[Finding] = [
-        Finding(
-            plugin="forensics",
-            title="PCAPNG packet summary",
-            detail=f"Parsed {pkt_count} Enhanced Packet Blocks from {path.name}",
-            confidence="info",
-            artifact_path=str(path),
-        )
-    ]
-    for flag in flags_seen:
+    return _analyze_packet_stream(packets, linktype, path, matcher, "PCAPNG")
+
+
+def inspect_bmp_lsb(path: Path, matcher: FlagMatcher) -> list[Finding]:
+    """Extract LSB bitstream from uncompressed BMP image pixel bytes."""
+    data = path.read_bytes()
+    if len(data) < 54 or not data.startswith(b"BM"):
+        return []
+    pix_off = struct.unpack("<I", data[10:14])[0]
+    bpp = struct.unpack("<H", data[28:30])[0]
+    if bpp not in (8, 24, 32) or pix_off >= len(data):
+        return []
+    lsb = _extract_lsb_bytes(data[pix_off:])
+    flags = matcher.find_flags_bytes(lsb)
+    if flags:
+        return [
+            Finding(
+                plugin="forensics",
+                title="Flag recovered from BMP LSB plane",
+                detail=f"Found `{flags[0]}` in {path.name}",
+                confidence="high",
+                flag_candidate=flags[0],
+                artifact_path=str(path),
+            )
+        ]
+    return []
+
+
+def inspect_text_stego(text: str, matcher: FlagMatcher, source: str) -> list[Finding]:
+    """Detect zero-width Unicode steganography and trailing whitespace (SNOW) bits."""
+    findings: list[Finding] = []
+    zw_bits = "".join("0" if ch == "\u200b" else ("1" if ch == "\u200c" else "") for ch in text)
+    if len(zw_bits) >= 24:
+        raw = bytes(int(zw_bits[i : i + 8], 2) for i in range(0, len(zw_bits) - (len(zw_bits) % 8), 8))
+        dec = raw.decode("utf-8", errors="ignore")
+        flags = matcher.find_flags(dec)
+        if flags or sum(1 for c in dec if 32 <= ord(c) <= 126) / max(1, len(dec)) >= 0.8:
+            findings.append(
+                Finding(
+                    plugin="forensics",
+                    title="Zero-width Unicode steganography decoded",
+                    detail=f"[{source}] {dec[:180]}",
+                    confidence="high" if flags else "medium",
+                    flag_candidate=flags[0] if flags else None,
+                )
+            )
+
+    ws_bits = []
+    for line in text.splitlines():
+        trail = line[len(line.rstrip(" \t")) :]
+        for ch in trail:
+            if ch in (" ", "\t"):
+                ws_bits.append("0" if ch == " " else "1")
+    if len(ws_bits) >= 32:
+        joined = "".join(ws_bits)
+        raw_ws = bytes(int(joined[i : i + 8], 2) for i in range(0, len(joined) - (len(joined) % 8), 8))
+        dec_ws = raw_ws.decode("utf-8", errors="ignore")
+        flags_ws = matcher.find_flags(dec_ws)
+        if flags_ws:
+            findings.append(
+                Finding(
+                    plugin="forensics",
+                    title="Whitespace (SNOW) steganography decoded",
+                    detail=f"[{source}] {dec_ws[:180]}",
+                    confidence="high",
+                    flag_candidate=flags_ws[0],
+                )
+            )
+    return findings
+
+
+def inspect_carved_embedded(path: Path, artifact: FileArtifact, matcher: FlagMatcher, carve_dir: Path | None = None) -> list[Finding]:
+    """Inspect embedded ZIP/PNG signatures inside carrier files and optionally carve them to disk."""
+    if not artifact.embedded_signatures:
+        return []
+    data = path.read_bytes()
+    findings: list[Finding] = []
+    for off, sig in artifact.embedded_signatures[:5]:
+        blob = data[off:]
+        if carve_dir:
+            carve_dir.mkdir(parents=True, exist_ok=True)
+            out_file = carve_dir / f"{path.stem}_0x{off:x}.{sig.lower()}"
+            out_file.write_bytes(blob)
+        if sig == "ZIP":
+            try:
+                with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
+                    names = zf.namelist()
+                    findings.append(
+                        Finding(
+                            plugin="forensics",
+                            title=f"Carved embedded ZIP at 0x{off:x}",
+                            detail=f"{path.name}: entries={names[:10]}",
+                            confidence="medium",
+                            artifact_path=str(path),
+                        )
+                    )
+                    for name in names[:10]:
+                        info = zf.getinfo(name)
+                        if not info.is_dir() and not (info.flag_bits & 0x1) and info.file_size <= 65_536:
+                            for fl in matcher.find_flags_bytes(zf.read(name)):
+                                findings.append(
+                                    Finding(
+                                        plugin="forensics",
+                                        title=f"Flag recovered from carved ZIP ({name})",
+                                        detail=f"`{fl}`",
+                                        confidence="high",
+                                        flag_candidate=fl,
+                                        artifact_path=str(path),
+                                    )
+                                )
+            except zipfile.BadZipFile:
+                pass
+    return findings
+
+
+def inspect_disk_or_sqlite(path: Path, matcher: FlagMatcher) -> list[Finding]:
+    """Inspect SQLite databases and disk/filesystem images (MBR, GPT, ext2/3/4, NTFS, FAT32, ISO9660)."""
+    findings: list[Finding] = []
+    data = path.read_bytes()[:2_097_152]
+
+    if data.startswith(b"SQLite format 3\x00"):
+        try:
+            with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True) as conn:
+                tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+                findings.append(
+                    Finding(
+                        plugin="forensics",
+                        title="SQLite 3 database inspected",
+                        detail=f"{path.name}: tables={tables[:15]}",
+                        confidence="info",
+                        artifact_path=str(path),
+                        data={"tables": tables},
+                    )
+                )
+                for tbl in tables[:15]:
+                    if not re.fullmatch(r"[A-Za-z0-9_]+", tbl):
+                        continue
+                    for row in conn.execute(f'SELECT * FROM "{tbl}" LIMIT 200').fetchall():
+                        row_txt = " ".join(str(x) for x in row if x is not None)
+                        for fl in matcher.find_flags(row_txt):
+                            findings.append(
+                                Finding(
+                                    plugin="forensics",
+                                    title=f"Flag found in SQLite table ({tbl})",
+                                    detail=f"`{fl}`",
+                                    confidence="high",
+                                    flag_candidate=fl,
+                                    artifact_path=str(path),
+                                )
+                            )
+        except sqlite3.Error:
+            pass
+        return findings
+
+    fs_tags: list[str] = []
+    if len(data) >= 512 and data[510:512] == b"\x55\xaa":
+        fs_tags.append("MBR boot signature (0x55AA)")
+    if len(data) >= 520 and data[512:520] == b"EFI PART":
+        fs_tags.append("GPT partition table")
+    if len(data) >= 1082 and data[0x438:0x43A] == b"\x53\xef":
+        fs_tags.append("ext2/ext3/ext4 superblock")
+    if len(data) >= 90 and data[82:90] == b"FAT32   ":
+        fs_tags.append("FAT32 filesystem")
+    if len(data) >= 11 and data[3:11] == b"NTFS    ":
+        fs_tags.append("NTFS filesystem")
+    if len(data) >= 0x8006 and data[0x8001:0x8006] == b"CD001":
+        fs_tags.append("ISO9660 filesystem")
+
+    if fs_tags:
         findings.append(
             Finding(
                 plugin="forensics",
-                title="Flag found in PCAPNG packet",
-                detail=f"Found `{flag}` in {path.name}",
-                confidence="high",
-                flag_candidate=flag,
+                title="Disk / filesystem signatures detected",
+                detail=f"{path.name}: {', '.join(fs_tags)}",
+                confidence="info",
+                artifact_path=str(path),
+                data={"filesystems": fs_tags},
+            )
+        )
+    return findings
+
+
+def inspect_memory_dump(path: Path, matcher: FlagMatcher) -> list[Finding]:
+    """Triage memory dumps (.vmem/.dmp/.raw) for OS banners and environment secrets."""
+    head = path.read_bytes()[:4_194_304]
+    findings: list[Finding] = []
+    os_hints: list[str] = []
+    if head.startswith((b"PAGEDUMP", b"PAGEDU64", b"MDMP")):
+        os_hints.append("Windows crash/minidump")
+    m_lin = re.search(rb"Linux version [^\x00\r\n]{8,100}", head)
+    if m_lin:
+        os_hints.append(m_lin.group(0).decode("ascii", errors="ignore"))
+    if os_hints:
+        findings.append(
+            Finding(
+                plugin="forensics",
+                title="Memory dump / kernel signature detected",
+                detail=f"{path.name}: {'; '.join(os_hints)} (analyze with Volatility3 `windows.pslist`/`linux.bash`)",
+                confidence="info",
                 artifact_path=str(path),
             )
         )
-    if snippets:
+    for fl in matcher.find_flags_bytes(head):
         findings.append(
             Finding(
                 plugin="forensics",
-                title="Interesting PCAPNG ASCII payloads",
-                detail=" | ".join(snippets[:6]),
-                confidence="low",
+                title="Flag found in memory dump strings",
+                detail=f"{path.name}: `{fl}`",
+                confidence="high",
+                flag_candidate=fl,
                 artifact_path=str(path),
             )
         )
@@ -480,22 +796,30 @@ def inspect_pcapng(path: Path, matcher: FlagMatcher) -> list[Finding]:
 
 
 class ForensicsPlugin(BasePlugin):
-    """Inspects images (PNG/JPEG/GIF), PDFs, WAV audio, archives, and PCAP/PCAPNG captures."""
+    """Inspects images (PNG/JPEG/GIF/BMP), PDFs, WAV audio, PCAP/PCAPNG, carved archives, disks/SQLite, and memory dumps."""
 
     name = "forensics"
     category = "forensics"
-    description = "PNG chunk/IHDR-CRC/LSB extractor, WAV/GIF/JPEG/PDF forensics, PCAP/PCAPNG parser"
+    description = "PNG/BMP/WAV/GIF/JPEG/PDF/Unicode steg, PCAP/PCAPNG (DNS/ICMP/USB-HID), carving, SQLite/disk & memory triage"
     priority = 30
 
     def applies_to(self, ctx: ChallengeContext) -> bool:
-        return bool(ctx.artifacts)
+        return bool(ctx.artifacts or ctx.text)
 
     def run(self, ctx: ChallengeContext) -> PluginResult:
         matcher = FlagMatcher(ctx.flag_pattern, ctx.flag_prefix)
         findings: list[Finding] = []
+        carve_dir = Path(ctx.extra["carve_dir"]) if ctx.extra.get("carve_dir") else None
+
+        if ctx.text:
+            findings.extend(inspect_text_stego(ctx.text, matcher, "inline text"))
+
         for artifact in ctx.artifacts:
+            sfx = artifact.path.suffix.lower()
             if "PNG" in artifact.magic_type:
                 findings.extend(inspect_png(artifact.path, matcher))
+            elif artifact.path.read_bytes()[:2] == b"BM" and sfx == ".bmp":
+                findings.extend(inspect_bmp_lsb(artifact.path, matcher))
             elif "PCAPNG" in artifact.magic_type:
                 findings.extend(inspect_pcapng(artifact.path, matcher))
             elif "PCAP" in artifact.magic_type:
@@ -506,6 +830,17 @@ class ForensicsPlugin(BasePlugin):
                 findings.extend(inspect_gif(artifact.path, matcher))
             elif "JPEG" in artifact.magic_type or "PDF" in artifact.magic_type:
                 findings.extend(inspect_eof_trailing(artifact.path, artifact, matcher))
+
+            if artifact.embedded_signatures:
+                findings.extend(inspect_carved_embedded(artifact.path, artifact, matcher, carve_dir=carve_dir))
+
+            if "SQLite" in artifact.magic_type or sfx in {".db", ".sqlite", ".img", ".dd", ".iso"}:
+                findings.extend(inspect_disk_or_sqlite(artifact.path, matcher))
+            elif sfx in {".dmp", ".vmem", ".mem"} or ("Binary" in artifact.magic_type and artifact.size >= 1_048_576):
+                findings.extend(inspect_memory_dump(artifact.path, matcher))
+            elif ("text" in artifact.magic_type.lower() or sfx in {".txt", ".md", ".html"}) and artifact.size <= 512 * 1024:
+                txt = artifact.path.read_text(encoding="utf-8", errors="ignore")
+                findings.extend(inspect_text_stego(txt, matcher, artifact.path.name))
 
         return PluginResult(
             plugin_name=self.name,

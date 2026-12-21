@@ -9,7 +9,7 @@ from pathlib import Path
 from ctf_tool.core.flag import FlagMatcher
 from ctf_tool.core.models import ChallengeContext
 from ctf_tool.core.triage import triage_file
-from ctf_tool.plugins.web import WebPlugin, inspect_html_artifacts, inspect_jwts
+from ctf_tool.plugins.web import WebPlugin, audit_web_source, inspect_html_artifacts, inspect_jwts
 
 
 def _b64url(obj: dict[str, object]) -> str:
@@ -53,3 +53,20 @@ def test_js_atob_charcode_and_hidden_input() -> None:
     findings = inspect_html_artifacts(html, FlagMatcher(prefix="CTF"), "app.html")
     flags = {f.flag_candidate for f in findings if f.flag_candidate}
     assert {"CTF{js_atob_ok}", "CTF{charcode_ok}", "CTF{hidden_inp}"} <= flags
+
+
+def test_web_source_audit_all_classes() -> None:
+    app_py = (
+        "SECRET_KEY = 'dev-secret'\n"
+        "cursor.execute(f'SELECT * FROM users WHERE name={user}')\n"
+        "return render_template_string(request.args.get('tpl'))\n"
+        "r = requests.get(request.args.get('url'))\n"
+        "return open(os.path.join('/var/www', request.args.get('file'))).read()\n"
+        "f.save(os.path.join('/uploads', file.filename))\n"
+        "obj = Item.query.get(request.args.get('id'))\n"
+        "html = '<div x=\"' + val + '\">'  # plus innerHTML sink below\n"
+        "el.innerHTML = userInput;\n"
+    )
+    findings = audit_web_source(app_py, "app.py")
+    classes = {f.data.get("web_class") for f in findings}
+    assert {"SQL Injection", "SSTI", "SSRF", "LFI/Path Traversal", "File Upload", "Auth / Loose Comparison", "IDOR", "XSS"} <= classes

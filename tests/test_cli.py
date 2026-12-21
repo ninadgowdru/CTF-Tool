@@ -13,7 +13,7 @@ def test_cli_list_plugins(capsys) -> None:  # type: ignore[no-untyped-def]
     rc = main(["list-plugins"])
     assert rc == 0
     out = capsys.readouterr().out
-    for name in ("crypto", "osint", "forensics", "rev", "pwn", "web"):
+    for name in ("crypto", "osint", "forensics", "web", "rev", "pwn", "misc"):
         assert name in out
 
 

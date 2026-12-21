@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 import struct
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -11,10 +13,15 @@ from ctf_tool.core.models import ChallengeContext
 from ctf_tool.core.triage import triage_file
 from ctf_tool.plugins.forensics import (
     ForensicsPlugin,
+    inspect_bmp_lsb,
+    inspect_carved_embedded,
+    inspect_disk_or_sqlite,
     inspect_gif,
+    inspect_memory_dump,
     inspect_pcap,
     inspect_pcapng,
     inspect_png,
+    inspect_text_stego,
     inspect_wav,
 )
 
@@ -127,3 +134,99 @@ def test_wav_lsb_and_gif_and_pcapng(tmp_path: Path) -> None:
     pcapng_p = tmp_path / "trace.pcapng"
     pcapng_p.write_bytes(shb + epb)
     assert any(f.flag_candidate == "CTF{pcapng_win}" for f in inspect_pcapng(pcapng_p, FlagMatcher(prefix="CTF")))
+
+
+def test_pcap_dns_icmp_usb_hid(tmp_path: Path) -> None:
+    matcher = FlagMatcher(prefix="CTF")
+
+    # 1. PCAP with Ethernet -> IPv4 -> UDP:53 DNS hex subdomain exfiltration + ICMP Echo
+    def _eth_ipv4(proto: int, l4: bytes) -> bytes:
+        eth = b"\x00" * 12 + b"\x08\x00"
+        ip = struct.pack(">BBHHHBBHII", 0x45, 0, 20 + len(l4), 1, 0, 64, proto, 0, 0x0A000001, 0x08080808)
+        return eth + ip + l4
+
+    def _dns_query(lbl: str) -> bytes:
+        qname = b"".join(bytes([len(p)]) + p.encode() for p in f"{lbl}.exfil.local".split(".")) + b"\x00"
+        dns = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + qname + struct.pack(">HH", 1, 1)
+        udp = struct.pack(">HHHH", 12345, 53, 8 + len(dns), 0)
+        return _eth_ipv4(17, udp + dns)
+
+    flag_hex = b"CTF{dns_exfil_ok}".hex()
+    p1 = _dns_query(flag_hex[:16])
+    p2 = _dns_query(flag_hex[16:])
+    icmp_pkt = _eth_ipv4(1, struct.pack(">BBHHH", 8, 0, 0, 1, 1) + b"CTF{icmp_win}")
+
+    pcap_p = tmp_path / "exfil.pcap"
+    gh = struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+    recs = b"".join(struct.pack("<IIII", 1, i, len(pk), len(pk)) + pk for i, pk in enumerate((p1, p2, icmp_pkt)))
+    pcap_p.write_bytes(gh + recs)
+    hits = inspect_pcap(pcap_p, matcher)
+    flags = {f.flag_candidate for f in hits if f.flag_candidate}
+    assert {"CTF{dns_exfil_ok}", "CTF{icmp_win}"} <= flags
+
+    # 2. USB HID keyboard PCAP (linktype 220 = USBPcap): "ctf{hid}"
+    hid_reports = [
+        bytes([0x02, 0, 0x06, 0, 0, 0, 0, 0]),  # C
+        bytes([0x02, 0, 0x17, 0, 0, 0, 0, 0]),  # T
+        bytes([0x02, 0, 0x09, 0, 0, 0, 0, 0]),  # F
+        bytes([0x02, 0, 0x2F, 0, 0, 0, 0, 0]),  # {
+        bytes([0x00, 0, 0x0B, 0, 0, 0, 0, 0]),  # h
+        bytes([0x00, 0, 0x0C, 0, 0, 0, 0, 0]),  # i
+        bytes([0x00, 0, 0x07, 0, 0, 0, 0, 0]),  # d
+        bytes([0x02, 0, 0x30, 0, 0, 0, 0, 0]),  # }
+    ]
+    usb_pcap = tmp_path / "usb.pcap"
+    gh_usb = struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 220)
+    usb_recs = b"".join(struct.pack("<IIII", 1, i, 27 + len(r), 27 + len(r)) + b"\x00" * 27 + r for i, r in enumerate(hid_reports))
+    usb_pcap.write_bytes(gh_usb + usb_recs)
+    assert any(f.flag_candidate == "CTF{hid}" for f in inspect_pcap(usb_pcap, matcher))
+
+
+def test_bmp_unicode_carving_sqlite_disk_and_memory(tmp_path: Path) -> None:
+    matcher = FlagMatcher(prefix="CTF")
+
+    # 1. BMP LSB
+    sec = b"CTF{bmp_lsb_ok}\x00"
+    bits = [(byte >> shift) & 1 for byte in sec for shift in range(7, -1, -1)]
+    pix = bytes(0x80 | b for b in bits) + b"\x80" * 16
+    bmp_p = tmp_path / "img.bmp"
+    bmp_hdr = b"BM" + struct.pack("<IHHI", 54 + len(pix), 0, 0, 54) + struct.pack("<IIIHHIIIIII", 40, 8, 8, 1, 24, 0, len(pix), 0, 0, 0, 0)
+    bmp_p.write_bytes(bmp_hdr + pix)
+    assert any(f.flag_candidate == "CTF{bmp_lsb_ok}" for f in inspect_bmp_lsb(bmp_p, matcher))
+
+    # 2. Zero-width Unicode steg
+    zw = "".join("\u200b" if ((byte >> shift) & 1) == 0 else "\u200c" for byte in b"CTF{zw_steg}" for shift in range(7, -1, -1))
+    assert any(f.flag_candidate == "CTF{zw_steg}" for f in inspect_text_stego(f"Hello{zw}World", matcher, "msg.txt"))
+
+    # 3. Carved embedded ZIP inside PNG carrier
+    zp = tmp_path / "inner.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+        zf.writestr("secret.txt", "CTF{carved_zip_win}")
+    carrier = tmp_path / "poly.png"
+    carrier.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16 + zp.read_bytes())
+    art, _ = triage_file(carrier, matcher)
+    carve_out = tmp_path / "carved"
+    c_hits = inspect_carved_embedded(carrier, art, matcher, carve_dir=carve_out)
+    assert any(f.flag_candidate == "CTF{carved_zip_win}" for f in c_hits)
+    assert any(carve_out.iterdir())
+
+    # 4. SQLite DB + MBR/ext4 disk + Memory dump
+    db_p = tmp_path / "chall.db"
+    with sqlite3.connect(db_p) as conn:
+        conn.execute("CREATE TABLE notes (id INT, body TEXT)")
+        conn.execute("INSERT INTO notes VALUES (1, 'CTF{sqlite_row_win}')")
+        conn.commit()
+    assert any(f.flag_candidate == "CTF{sqlite_row_win}" for f in inspect_disk_or_sqlite(db_p, matcher))
+
+    disk_p = tmp_path / "disk.img"
+    disk = bytearray(2048)
+    disk[510:512] = b"\x55\xaa"
+    disk[0x438:0x43A] = b"\x53\xef"
+    disk_p.write_bytes(bytes(disk))
+    d_hits = inspect_disk_or_sqlite(disk_p, matcher)
+    assert d_hits and "ext2/ext3/ext4" in d_hits[0].detail
+
+    mem_p = tmp_path / "ram.vmem"
+    mem_p.write_bytes(b"PAGEDU64" + b"\x00" * 64 + b"FLAG=CTF{mem_dump_ok}\x00")
+    m_hits = inspect_memory_dump(mem_p, matcher)
+    assert any(f.flag_candidate == "CTF{mem_dump_ok}" for f in m_hits)

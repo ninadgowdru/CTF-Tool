@@ -239,6 +239,36 @@ CURATED_PLAYBOOK: tuple[TechniqueCard, ...] = (
             "For hardware captures, decode UART baud rate / SPI MOSI-MISO / I2C frames into ASCII bytes.",
         ),
     ),
+    TechniqueCard(
+        id="web-server-side-sinks",
+        category="web",
+        title="Web Server-Side Security Checklist (SQLi/XSS/SSTI/SSRF/LFI/Upload/IDOR)",
+        triggers=("sql injection", "ssti", "ssrf", "lfi", "path traversal", "file upload", "idor"),
+        summary="Web source audits check unparameterized SQL queries, template string rendering, unsanitized file paths/uploads, SSRF URL fetches, and missing object-level authorization.",
+        next_steps=(
+            "Verify parameterized SQL queries, template context escaping, canonicalized file-path prefix checks, and server-side ownership validation.",
+        ),
+    ),
+    TechniqueCard(
+        id="crypto-hash-length-ext",
+        category="crypto",
+        title="Hash Identification & Length-Extension Audit",
+        triggers=("md5", "sha-1", "sha-256", "bcrypt", "argon2", "length-extension"),
+        summary="Crypto hash challenges test algorithm identification, salted vs unsalted formats, and Merkle-Damgard H(secret || msg) length-extension weaknesses.",
+        next_steps=(
+            "Replace `H(secret + msg)` MAC constructions with `HMAC(secret, msg)`.",
+        ),
+    ),
+    TechniqueCard(
+        id="misc-qr-scripts-esolangs",
+        category="misc",
+        title="Misc Scripting, Esoteric Languages & QR/Barcode Guide",
+        triggers=("brainfuck", "ook!", "powershell", "nmap", "qr-style", "zbarimg"),
+        summary="Misc challenges commonly wrap flags in Brainfuck/Ook!, PowerShell UTF-16LE Base64, Bash ANSI-C escapes, ASCII QR matrices, or Nmap/network logs.",
+        next_steps=(
+            "Decode shell wrappers first, run bounded Brainfuck/Ook! interpreters, or render ASCII QR matrices to PNG for scanning.",
+        ),
+    ),
 )
 
 

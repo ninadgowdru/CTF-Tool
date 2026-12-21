@@ -20,12 +20,72 @@ _SOURCE_MAP_RE = re.compile(r"sourceMappingURL\s*=\s*([^\s*]+)")
 _CHARCODE_RE = re.compile(r"String\.fromCharCode\(\s*([0-9,\s]{6,500})\s*\)")
 _ATOB_RE = re.compile(r"""atob\(\s*['"]([A-Za-z0-9+/=]{8,512})['"]\s*\)""")
 _HIDDEN_INPUT_RE = re.compile(r"""<input[^>]+type=['"]?hidden['"]?[^>]*>""", re.IGNORECASE)
+_JS_ROUTE_RE = re.compile(r"""(?:fetch|axios\.\w+|open)\(\s*['"]([/?][A-Za-z0-9_./?&=-]{2,120})['"]""")
 
 _SEC_HEADERS = (
     "Content-Security-Policy",
     "Strict-Transport-Security",
     "X-Frame-Options",
     "X-Content-Type-Options",
+)
+
+_WEB_SOURCE_RULES: tuple[tuple[str, str, re.Pattern[str], str, str], ...] = (
+    (
+        "SQL Injection",
+        "Potential unparameterized SQL query (SQLi)",
+        re.compile(r"""(?:execute|query|mysqli_query|cursor\.execute)\s*\(\s*(?:f['"]|['"][^'"]*['"]\s*[+%.]|.*\$_(?:GET|POST|REQUEST|COOKIE))""", re.IGNORECASE),
+        "high",
+        "Use parameterized/prepared statements (`cursor.execute('SELECT ... WHERE id=?', (val,))`).",
+    ),
+    (
+        "SSTI",
+        "Potential Server-Side Template Injection (SSTI)",
+        re.compile(r"""(?:render_template_string|jinja2\.Template|mako\.template\.Template)\s*\([^)]*(?:request\.|f['"]|[+%]|\.format\()"""),
+        "high",
+        "Never pass user input as a template string; pass variables into `render_template('file.html', val=val)`.",
+    ),
+    (
+        "XSS",
+        "Potential Cross-Site Scripting (XSS) sink",
+        re.compile(r"""(?:\.innerHTML\s*=|document\.write\s*\(|dangerouslySetInnerHTML|\|safe\b|Markup\s*\(|echo\s+\$_(?:GET|POST|REQUEST))"""),
+        "medium",
+        "Use safe DOM text APIs (`textContent`) and automatic contextual HTML escaping.",
+    ),
+    (
+        "SSRF",
+        "Potential Server-Side Request Forgery (SSRF)",
+        re.compile(r"""(?:requests\.(?:get|post|request)|urllib\.request\.urlopen|fetch|curl_exec|file_get_contents)\s*\([^)]*(?:request\.|req\.|params|args|\$_(?:GET|POST))"""),
+        "medium",
+        "Validate destination URLs against an explicit host/scheme allowlist and block private/metadata IP ranges.",
+    ),
+    (
+        "LFI/Path Traversal",
+        "Potential LFI / Path Traversal sink",
+        re.compile(r"""(?:(?:include|require|include_once|require_once)\s*\(?[^;]*\$_(?:GET|POST|REQUEST)|(?:open|send_file|send_from_directory|readFile)\s*\([^)]*(?:request\.|req\.|params|\$_(?:GET|POST)))"""),
+        "high",
+        "Canonicalize paths (`os.path.realpath`), enforce a base-directory prefix check, or map IDs via an allowlist.",
+    ),
+    (
+        "File Upload",
+        "Potential unrestricted file upload handling",
+        re.compile(r"""(?:move_uploaded_file\s*\(|\.save\s*\([^)]*filename)"""),
+        "medium",
+        "Sanitize filenames (`secure_filename`), enforce an extension allowlist, store outside webroot, and generate random names.",
+    ),
+    (
+        "Auth / Loose Comparison",
+        "Hardcoded secret or loose PHP equality on auth/token check",
+        re.compile(r"""(?:SECRET_KEY\s*=\s*['"][^'"]{4,}['"]|jwt\.decode\([^)]*verify\s*=\s*False|\$_(?:GET|POST|COOKIE)\[[^\]]+\]\s*==\s*|strcmp\s*\([^)]+\)\s*==\s*0)"""),
+        "medium",
+        "Load secrets from environment/KMS, require strict `===` / constant-time `hash_equals()`, and verify JWT signatures.",
+    ),
+    (
+        "IDOR",
+        "Direct object ID lookup from request parameter (check authorization)",
+        re.compile(r"""(?:\.get\(\s*(?:request|req)\.(?:args|params|query)|WHERE\s+\w*id\s*=\s*\$_(?:GET|POST)|req\.params\.id\b)""", re.IGNORECASE),
+        "low",
+        "Enforce server-side object ownership / role checks before returning or modifying records by ID.",
+    ),
 )
 
 
@@ -151,6 +211,39 @@ def inspect_html_artifacts(text: str, matcher: FlagMatcher, source: str) -> list
                 flag_candidate=flags[0] if flags else None,
             )
         )
+
+    routes = sorted(set(_JS_ROUTE_RE.findall(text)))[:15]
+    if routes:
+        findings.append(
+            Finding(
+                plugin="web",
+                title="Client-side API/endpoint references",
+                detail=f"[{source}] {', '.join(routes)}",
+                confidence="info",
+                data={"routes": routes},
+            )
+        )
+    return findings
+
+
+def audit_web_source(text: str, source: str) -> list[Finding]:
+    """Static security audit for backend/frontend web source code (SQLi/XSS/SSTI/SSRF/IDOR/Auth/Upload/LFI)."""
+    findings: list[Finding] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("//", "#", "/*", "*")):
+            continue
+        for category_tag, title, pattern, conf, remediation in _WEB_SOURCE_RULES:
+            if pattern.search(stripped):
+                findings.append(
+                    Finding(
+                        plugin="web",
+                        title=f"[{category_tag}] {title}",
+                        detail=f"[{source}:{lineno}] `{stripped[:120]}` -> {remediation}",
+                        confidence=conf,
+                        data={"line": lineno, "web_class": category_tag, "remediation": remediation},
+                    )
+                )
     return findings
 
 
@@ -178,7 +271,7 @@ class WebPlugin(BasePlugin):
         if ctx.url or ctx.text:
             return True
         return any(
-            a.path.suffix.lower() in {".html", ".htm", ".js", ".json", ".txt", ".http"}
+            a.path.suffix.lower() in {".html", ".htm", ".js", ".ts", ".jsx", ".tsx", ".py", ".php", ".sql", ".json", ".txt", ".http"}
             for a in ctx.artifacts
         )
 
@@ -190,14 +283,18 @@ class WebPlugin(BasePlugin):
         if ctx.text:
             findings.extend(inspect_jwts(ctx.text, matcher, "inline text"))
             findings.extend(inspect_html_artifacts(ctx.text, matcher, "inline text"))
+            findings.extend(audit_web_source(ctx.text, "inline text"))
 
         for artifact in ctx.artifacts:
             if artifact.size > 1024 * 1024:
                 continue
-            if artifact.path.suffix.lower() in {".html", ".htm", ".js", ".json", ".txt", ".http"}:
+            sfx = artifact.path.suffix.lower()
+            if sfx in {".html", ".htm", ".js", ".ts", ".jsx", ".tsx", ".py", ".php", ".sql", ".json", ".txt", ".http"}:
                 content = artifact.path.read_text(encoding="utf-8", errors="ignore")
                 findings.extend(inspect_jwts(content, matcher, artifact.path.name))
                 findings.extend(inspect_html_artifacts(content, matcher, artifact.path.name))
+                if sfx in {".py", ".php", ".js", ".ts", ".jsx", ".tsx", ".html"}:
+                    findings.extend(audit_web_source(content, artifact.path.name))
 
         if ctx.url:
             if not ctx.allow_network:

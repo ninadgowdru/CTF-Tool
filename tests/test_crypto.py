@@ -11,9 +11,11 @@ from ctf_tool.core.models import ChallengeContext
 from ctf_tool.plugins.crypto import (
     CryptoPlugin,
     _is_probable_prime,
+    audit_aes_mistakes,
     crib_xor_prefix,
     decode_pipeline,
     detect_ecb_blocks,
+    identify_hashes,
     parse_pem_rsa_pubkeys,
     solve_ecdsa_nonce_reuse,
     solve_lcg_text,
@@ -290,3 +292,19 @@ def test_hardened_rsa_variants_pem_lcg_ecdsa_and_ecb() -> None:
     blk = b"A" * 16
     ecb_hex = (blk + b"B" * 16 + blk).hex()
     assert detect_ecb_blocks(ecb_hex, "test")
+
+    # 9. Baconian, Polybius, Hash ID + Length-Extension, and AES flaws
+    # Baconian for "HELLO" -> H(00111)=AABBB, E(00100)=AABAA, L(01011)=ABABB, O(01110)=ABBBA
+    bac = "AABBB AABAA ABABB ABABB ABBBA"
+    assert any(h.value == "HELLO" for h in decode_pipeline(bac, matcher))
+    # Polybius for "HELLO" -> 23 15 31 31 34
+    assert any(h.value == "HELLO" for h in decode_pipeline("23 15 31 31 34", matcher))
+
+    h_blob = "5d41402abc4b2a76b9719d911017c592\nsig = sha256(secret + msg)"
+    h_hits = identify_hashes(h_blob, "auth.py")
+    assert any("Hash format identification" in f.title for f in h_hits)
+    assert any("length-extension" in f.title for f in h_hits)
+
+    aes_src = "c = AES.new(k, AES.MODE_ECB)\nc2 = AES.new(k, AES.MODE_CBC, b'\\x00'*16)\n" + ("aa" * 32 + "\n") * 2
+    aes_hits = audit_aes_mistakes(aes_src, "aes.py")
+    assert len(aes_hits) == 3

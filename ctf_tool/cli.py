@@ -98,6 +98,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         extra["osint_handle"] = args.handle
     if args.git_dir:
         extra["git_dirs"] = args.git_dir
+    if args.carve_dir:
+        extra["carve_dir"] = args.carve_dir
 
     ctx = ChallengeContext(
         files=files,
@@ -227,11 +229,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze.add_argument(
         "-c",
         "--categories",
-        help="Comma-separated categories to run (crypto,osint,forensics,rev,pwn,web)",
+        help="Comma-separated categories to run (crypto,osint,forensics,web,rev,pwn,misc)",
     )
     p_analyze.add_argument("--domain", help="Target domain for passive OSINT (with --allow-network)")
     p_analyze.add_argument("--handle", help="Target username/handle for OSINT lookups (with --allow-network)")
     p_analyze.add_argument("--git-dir", action="append", help="Local repo/directory containing .git history to inspect")
+    p_analyze.add_argument("--carve-dir", help="Optional directory to write carved embedded files (ZIP/PNG)")
     p_analyze.add_argument("--plugin-dir", help="Directory containing custom BasePlugin modules")
     p_analyze.add_argument(
         "--allow-network",
