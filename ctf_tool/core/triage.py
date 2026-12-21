@@ -37,6 +37,8 @@ _MAGIC_SIGNATURES: list[tuple[bytes, str]] = [
     (b"SQLite format 3\x00", "SQLite 3 database"),
     (b"\xca\xfe\xba\xbe", "Java .class / Mach-O universal"),
     (b"\x00asm", "WebAssembly (.wasm)"),
+    (b"II*\x00", "TIFF image (little-endian)"),
+    (b"MM\x00*", "TIFF image (big-endian)"),
     (b"RIFF", "RIFF container (WAV/AVI/WebP)"),
     (b"ID3", "MP3 audio (ID3)"),
     (b"fLaC", "FLAC audio"),
@@ -78,12 +80,16 @@ def detect_magic(data: bytes, path: Path | None = None) -> str:
         return "TAR archive"
     if data[:4] == b"RIFF" and len(data) >= 12 and data[8:12] == b"WAVE":
         return "WAV audio (RIFF)"
+    if data[:4] == b"RIFF" and len(data) >= 12 and data[8:12] == b"WEBP":
+        return "WebP image (RIFF)"
     if len(data) >= 16 and data[2:4] == b"\x0d\x0a" and (path and path.suffix.lower() == ".pyc"):
         return "Python bytecode (.pyc)"
     sample = data[:4096]
     printable = sum(1 for b in sample if 32 <= b <= 126 or b in (9, 10, 13))
     if printable / len(sample) > 0.9:
         suffix = path.suffix.lower() if path else ""
+        if suffix == ".eml":
+            return "Email message (.eml)"
         if suffix in {".py", ".js", ".c", ".cpp", ".html", ".json", ".txt", ".md"}:
             return f"Text/source ({suffix})"
         return "ASCII/UTF-8 text"

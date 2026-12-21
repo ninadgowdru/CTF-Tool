@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import struct
 import subprocess
 import zipfile
+import zlib
 from pathlib import Path
 
 from ctf_tool.core.flag import FlagMatcher
@@ -17,6 +19,8 @@ from ctf_tool.plugins.osint import (
     extract_osint_entities,
     inspect_git_repo,
     parse_document_metadata,
+    parse_eml_osint,
+    parse_image_osint_metadata,
     parse_jpeg_osint_metadata,
 )
 
@@ -110,7 +114,7 @@ def test_pdf_and_office_metadata(tmp_path: Path) -> None:
             '<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>CTF{docx_creator}</dc:creator></cp:coreProperties>',
         )
     d_meta = parse_document_metadata(docx)
-    assert d_meta["office_creator"] == "CTF{docx_creator}"
+    assert d_meta["doc_creator"] == "CTF{docx_creator}"
 
 
 def test_entities_snowflake_and_uuidv1() -> None:
@@ -145,3 +149,103 @@ def test_git_history_inspection(tmp_path: Path) -> None:
 
     findings = inspect_git_repo(repo, FlagMatcher(prefix="CTF"))
     assert any(f.flag_candidate == "CTF{git_log_osint}" for f in findings)
+
+
+def test_png_exif_webp_xmp_and_exif_b64_thumbnail(tmp_path: Path) -> None:
+    # 1. PNG with eXIf chunk
+    ihdr = struct.pack(">IIBBBBB", 10, 10, 8, 2, 0, 0, 0)
+    def ck(t: bytes, b: bytes) -> bytes:
+        return struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b) & 0xFFFFFFFF)
+
+    b64_flag = base64.b64encode(b"CTF{exif_b64}").decode().encode() + b"\x00"
+    # Minimal TIFF: 1 entry Make=b64_flag + next_ifd pointing to thumbnail offset/length
+    tiff = bytearray(b"II*\x00\x08\x00\x00\x00")
+    ifd0 = struct.pack("<H", 1) + struct.pack("<HHII", 0x010F, 2, len(b64_flag), 26) + struct.pack("<I", 26 + len(b64_flag))
+    ifd1_off = 26 + len(b64_flag)
+    thumb_off = ifd1_off + 30
+    ifd1 = struct.pack("<H", 2) + struct.pack("<HHII", 0x0201, 4, 1, thumb_off) + struct.pack("<HHII", 0x0202, 4, 1, 16) + struct.pack("<I", 0)
+    tiff_bytes = bytes(tiff) + ifd0 + b64_flag + ifd1 + (b"\xff\xd8" + b"\x00" * 12 + b"\xff\xd9")
+
+    png_p = tmp_path / "cam.png"
+    png_p.write_bytes(b"\x89PNG\r\n\x1a\n" + ck(b"IHDR", ihdr) + ck(b"eXIf", tiff_bytes) + ck(b"IEND", b""))
+    art, _ = triage_file(png_p, FlagMatcher(prefix="CTF"))
+    res = OsintPlugin().run(ChallengeContext(files=[png_p], artifacts=[art], flag_prefix="CTF"))
+    titles = {f.title for f in res.findings}
+    assert any("Base64 decoded in metadata" in t for t in titles)
+    assert "Embedded EXIF IFD1 thumbnail detected" in titles
+    assert any(f.flag_candidate == "CTF{exif_b64}" for f in res.findings)
+
+    # 2. WebP with XMP chunk
+    xmp = (
+        b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+        b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
+        b'xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">'
+        b'<rdf:Description photoshop:City="Zurich" photoshop:Country="Switzerland"/></rdf:RDF></x:xmpmeta>'
+    )
+    webp_body = b"WEBP" + b"XMP " + struct.pack("<I", len(xmp)) + xmp + (b"\x00" if len(xmp) % 2 else b"")
+    webp_p = tmp_path / "pic.webp"
+    webp_p.write_bytes(b"RIFF" + struct.pack("<I", len(webp_body)) + webp_body)
+    w_meta = parse_image_osint_metadata(webp_p.read_bytes(), "WebP image (RIFF)")
+    assert w_meta["xmp_city"] == "Zurich"
+    assert w_meta["xmp_country"] == "Switzerland"
+
+
+def test_eml_pdf_utf16_docx_comments_and_multi_geo(tmp_path: Path) -> None:
+    # 1. .eml with Received IP, X-header, and Base64 body
+    b64_body = base64.b64encode(b"Meet at 51.5007, -0.1246 and 48.8584, 2.2945 flag CTF{eml_osint}").decode()
+    eml = tmp_path / "clue.eml"
+    eml.write_text(
+        "From: Suspect <suspect@osint.example>\n"
+        "To: Analyst <analyst@osint.example>\n"
+        "Subject: Rendezvous\n"
+        "Received: from relay.internal ([198.51.100.77]) by mx.example\n"
+        "X-Clue: Look closely\n"
+        "Content-Type: text/plain; charset=utf-8\n"
+        "Content-Transfer-Encoding: base64\n\n"
+        + b64_body,
+        encoding="utf-8",
+    )
+    eml_findings = parse_eml_osint(eml, FlagMatcher(prefix="CTF"))
+    assert any(f.flag_candidate == "CTF{eml_osint}" for f in eml_findings)
+    coord_findings = [f for f in eml_findings if "Decimal GPS coordinates" in f.title]
+    assert len(coord_findings) == 2
+
+    # 2. PDF UTF-16BE Author + DOCX comments & external hyperlink
+    utf16_author = (b"\xfe\xff" + "CTF{pdf_utf16}".encode("utf-16-be")).hex()
+    pdf2 = tmp_path / "u16.pdf"
+    pdf2.write_bytes(f"%PDF-1.5\n<< /Author <{utf16_author}> >>\n%%EOF".encode())
+    assert parse_document_metadata(pdf2)["pdf_author"] == "CTF{pdf_utf16}"
+
+    docx2 = tmp_path / "comments.docx"
+    with zipfile.ZipFile(docx2, "w") as zf:
+        zf.writestr(
+            "word/comments.xml",
+            '<?xml version="1.0"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:author="Bob"><w:p><w:r><w:t>Hidden clue</w:t></w:r></w:p></w:comment></w:comments>',
+        )
+        zf.writestr(
+            "word/_rels/document.xml.rels",
+            '<?xml version="1.0"?><Relationships><Relationship Id="rId1" Target="https://osint.example/leak"/></Relationships>',
+        )
+    d2_meta = parse_document_metadata(docx2)
+    assert "Bob: Hidden clue" in d2_meta["doc_comments"]
+    assert "https://osint.example/leak" in d2_meta["doc_hyperlinks"]
+
+    # 3. Multi-Snowflake + DDM + W3W + PlusCode + MGRS + SSH key + Phone + Map URL
+    multi = (
+        "IDs: 1050000000000000000 and 1150000000000000000\n"
+        "DDM: N 48 51.500, E 2 17.667\n"
+        "Map: https://maps.google.com/?q=35.6586,139.7454\n"
+        "W3W: ///filled.count.soap Plus: 8FW4V75V+8Q MGRS: 31UDQ4825111932\n"
+        "Phone: +442079460958\n"
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataHere alice@jumpbox\n"
+    )
+    m_findings = extract_osint_entities(multi, FlagMatcher(prefix="CTF"), "multi.txt")
+    m_titles = [f.title for f in m_findings]
+    assert sum(1 for t in m_titles if t.startswith("Snowflake ID decoded")) == 2
+    assert "DDM GPS coordinates converted" in m_titles
+    assert "Map URL coordinates extracted" in m_titles
+    assert "What3Words locations detected" in m_titles
+    assert "Plus Codes (Open Location Code) detected" in m_titles
+    assert "MGRS grid coordinates detected" in m_titles
+    assert "SSH public key detected" in m_titles
+    assert "International phone numbers extracted" in m_titles
