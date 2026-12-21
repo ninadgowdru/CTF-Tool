@@ -1,6 +1,6 @@
-# CTF-Tool
-
 <div align="center">
+
+<h1 align="center">CTF-Tool</h1>
 
 **A modular, zero-dependency Python CLI framework for Jeopardy-style CTF triage, decoding, forensics extraction, OSINT pivoting, static auditing, and post-CTF writeup search.**
 
