@@ -266,7 +266,38 @@ CURATED_PLAYBOOK: tuple[TechniqueCard, ...] = (
         triggers=("brainfuck", "ook!", "powershell", "nmap", "qr-style", "zbarimg"),
         summary="Misc challenges commonly wrap flags in Brainfuck/Ook!, PowerShell UTF-16LE Base64, Bash ANSI-C escapes, ASCII QR matrices, or Nmap/network logs.",
         next_steps=(
-            "Decode shell wrappers first, run bounded Brainfuck/Ook! interpreters, or render ASCII QR matrices to PNG for scanning.",
+            "decode shell wrappers first, run bounded Brainfuck/Ook! interpreters, or render ASCII QR matrices to PNG for scanning.",
+        ),
+    ),
+    TechniqueCard(
+        id="web-portswigger-advanced",
+        category="web",
+        title="PortSwigger Academy Server/Client Security Audit",
+        triggers=("deserialization", "xxe", "prototype pollution", "command injection", "cors", "oauth", "csrf", "kid", "jku", "x-forwarded-host"),
+        summary="Modern web security audits cover insecure deserialization, XXE, JS prototype pollution, JWT header injections (`kid`/`jku`), OAuth `state`/`redirect_uri`, CORS credentials, and Host header trust.",
+        next_steps=(
+            "Verify `yaml.safe_load`/JSON over `pickle`/`unserialize`, disable XML external entities (`defusedxml`), and guard `__proto__` keys.",
+            "Validate JWT `alg` & header parameters (`kid`/`jku`), OAuth `state`/allowlisted `redirect_uri`, and strict `SameSite`/`HttpOnly` cookies.",
+        ),
+    ),
+    TechniqueCard(
+        id="crypto-ecc-gcm-zkp",
+        category="crypto",
+        title="CryptoHack ECC, AES-GCM & Interactive Protocol Checklist",
+        triggers=("elliptic", "curve", "point", "aes", "gcm", "nonce", "signature", "sage", "chal.py"),
+        summary="Modern crypto CTFs (e.g., CryptoHack) focus on elliptic curve order factorization, invalid-curve/Smart's attacks, AES-GCM forbidden nonce reuse, CBC padding/bit-flip, and Fiat-Shamir / ZKP challenges.",
+        next_steps=(
+            "Inspect server source (`chal.py`) for curve parameters `(p, a, b)`, order smoothness, reused nonces across signatures, or `AES.MODE_ECB`/`CTR`/`GCM` nonce handling.",
+        ),
+    ),
+    TechniqueCard(
+        id="pwn-heap-linux-internals",
+        category="pwn",
+        title="pwn.college Linux Internals & Heap Audit Checklist",
+        triggers=("malloc", "free", "tcache", "libc.so", "ld-2", "seccomp", "dockerfile", "strcpy", "gets"),
+        summary="Binary auditing & pwn.college archives examine libc allocator assumptions (`free` without NULLing, size checks), seccomp filters, setuid/sandbox setups, and stack/integer bounds.",
+        next_steps=(
+            "Audit `malloc`/`calloc`/`realloc`/`free` lifetimes for dangling pointers, signed integer comparisons before unsigned lengths, and `seccomp`/SUID boundaries.",
         ),
     ),
 )
@@ -530,10 +561,12 @@ def fetch_ctftime_recent_events(limit: int = 15) -> list[dict[str, Any]]:
 
 RECOMMENDED_WRITEUP_REPOS: tuple[str, ...] = (
     "p4-team/ctf",
+    "cryptohack/ctf_archive",
+    "pwncollege/ctf-archive",
+    "sajjadium/ctf-archives",
+    "picoCTF/ctf-primer",
     "ctfs/write-ups-2017",
     "ctfs/write-ups-2016",
-    "ctfs/write-ups-2015",
-    "ctfs/write-ups-2014",
 )
 
 

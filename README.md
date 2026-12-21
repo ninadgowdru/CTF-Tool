@@ -7,7 +7,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-2EA44F)](#design-principles)
 [![Plugins](https://img.shields.io/badge/Plugins-7%20Built--in%20%2B%20Custom-F97316)](#plugin-capabilities)
-[![Tests](https://img.shields.io/badge/Tests-48%20Passing-2EA44F)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-50%20Passing-2EA44F)](#development--testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-EAB308)](LICENSE)
 
 [Quick Start](#quick-start) • [Architecture](#architecture) • [Plugins](#plugin-capabilities) • [CLI Reference](#cli-reference) • [Benchmark](#nyu_ctf_bench-evaluation) • [Extending](#extending-with-custom-plugins)
@@ -81,7 +81,7 @@ Every `analyze` invocation follows a deterministic 5-stage pipeline orchestrated
                                           │
                                           ▼
   4. Writeup Playbook Matcher  [ctf_tool/core/kb.py]
-     • Matches artifacts and findings against 21 curated post-CTF technique cards + SQLite FTS5 KB
+     • Matches artifacts and findings against 24 curated post-CTF technique cards + SQLite FTS5 KB
                                           │
                                           ▼
   5. Structured Reporting      [Terminal Summary / JSON via --json and -o]
@@ -137,6 +137,15 @@ Every `analyze` invocation follows a deterministic 5-stage pipeline orchestrated
 
 </details>
 
+### Multi-Archive Training & Evaluation Summary
+
+| Benchmark / Archive | Mode | Total | Classified Correctly | With Findings | Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`NYU_CTF_Bench` (`development`)** | `--split development` | 57 | **51 (89.5%)** | **56 (98.2%)** | `6/57` static auto-flags recovered |
+| **`sajjadium/ctf-archives` (`ImaginaryCTF 2024`)** | `--split directory` | 53 | **43 (81.1%)** | **53 (100.0%)** | Full category coverage incl. Sage/MP3/PE.xz |
+| **`sajjadium/ctf-archives` (`picoCTF`)** | `--split directory` | 37 | **30 (81.1%)** | **36 (97.3%)** | Auto-solves `miniRSA`, `VaultDoor*`, `caesar`, `13` |
+| **`cryptohack/ctf_archive`** | Offline scan | 75 | **73 (97.3% Crypto/Auth)** | **72 (96.0%)** | Covers `.sage` ECC, LLL/Lattice, GM, AES modes |
+
 ---
 
 ## CLI Reference
@@ -171,7 +180,7 @@ ctf-tool decode ./cipher.txt --flag-prefix CTF
 
 ### `kb` — Writeup Knowledge Base (SQLite FTS5)
 
-Includes `21` built-in curated playbook cards and supports indexing local Markdown writeups or `5` recommended public GitHub CTF writeup repositories into `~/.ctf_tool/writeups.db`:
+Includes `24` built-in curated playbook cards and supports indexing local Markdown writeups or `7` recommended public GitHub CTF writeup repositories (`p4-team/ctf`, `cryptohack/ctf_archive`, `pwncollege/ctf-archive`, `sajjadium/ctf-archives`, `picoCTF/ctf-primer`, and `ctfs/write-ups-*`) into `~/.ctf_tool/writeups.db`:
 
 ```bash
 ctf-tool kb ingest ./my_writeups --event MyCTF2026
@@ -184,10 +193,11 @@ ctf-tool kb ctftime-events --limit 15 --allow-network
 
 ### `benchmark` — Dataset Evaluation
 
-Evaluate classifier accuracy, findings coverage, and offline static flag recovery against a local checkout of [`NYU_CTF_Bench`](https://github.com/NYU-LLM-CTF/NYU_CTF_Bench):
+Evaluate classifier accuracy, findings coverage, and offline static flag recovery against [`NYU_CTF_Bench`](https://github.com/NYU-LLM-CTF/NYU_CTF_Bench) or generic category-structured CTF archives (`--split directory`):
 
 ```bash
 ctf-tool benchmark ./NYU_CTF_Bench --split development
+ctf-tool benchmark ./ctf_archives/picoCTF --split directory
 ctf-tool benchmark ./NYU_CTF_Bench --split development -c crypto,forensics -o dev_metrics.json
 ```
 
@@ -222,6 +232,15 @@ Evaluated offline (`allow_network=False`, zero `test`-split leakage, without rea
 | `misc` | 6 | 4 (66.7%) | 5 | 2 |
 
 </details>
+
+### Multi-Archive Training & Evaluation Summary
+
+| Benchmark / Archive | Mode | Total | Classified Correctly | With Findings | Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`NYU_CTF_Bench` (`development`)** | `--split development` | 57 | **51 (89.5%)** | **56 (98.2%)** | `6/57` static auto-flags recovered |
+| **`sajjadium/ctf-archives` (`ImaginaryCTF 2024`)** | `--split directory` | 53 | **43 (81.1%)** | **53 (100.0%)** | Full category coverage incl. Sage/MP3/PE.xz |
+| **`sajjadium/ctf-archives` (`picoCTF`)** | `--split directory` | 37 | **30 (81.1%)** | **36 (97.3%)** | Auto-solves `miniRSA`, `VaultDoor*`, `caesar`, `13` |
+| **`cryptohack/ctf_archive`** | Offline scan | 75 | **73 (97.3% Crypto/Auth)** | **72 (96.0%)** | Covers `.sage` ECC, LLL/Lattice, GM, AES modes |
 
 ---
 
@@ -288,7 +307,7 @@ CTF-Tool/
 │       ├── pwn.py                       # ELF/PE hardening audit, C/C++ memory linter, Dockerfile
 │       ├── rev.py                       # Native/Intel HEX/bytecode/APK analyzers & rodata decoders
 │       └── web.py                       # JWT, HTML/JS audit, static SAST rules, passive GET
-└── tests/                               # 48 unit & end-to-end pytest tests
+└── tests/                               # 50 unit & end-to-end pytest tests
 ```
 
 ---
@@ -299,7 +318,7 @@ CTF-Tool/
 uv run --with pytest pytest -v
 ```
 
-Latest verified test run: `48 passed in 0.91s`.
+Latest verified test run: `50 passed in 0.98s`.
 
 ---
 

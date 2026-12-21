@@ -70,3 +70,33 @@ def test_web_source_audit_all_classes() -> None:
     findings = audit_web_source(app_py, "app.py")
     classes = {f.data.get("web_class") for f in findings}
     assert {"SQL Injection", "SSTI", "SSRF", "LFI/Path Traversal", "File Upload", "Auth / Loose Comparison", "IDOR", "XSS"} <= classes
+
+
+def test_portswigger_extended_web_audit_and_jwt_header_checks() -> None:
+    app_src = (
+        "subprocess.run(cmd, shell=True)\n"
+        "data = pickle.loads(raw)\n"
+        "tree = lxml.etree.fromstring(xml_body)\n"
+        "Object.assign({}, JSON.parse(req.body))\n"
+        "return redirect(request.args.get('next'))\n"
+        "host = request.headers.get('X-Forwarded-Host')\n"
+    )
+    findings = audit_web_source(app_src, "server.py")
+    classes = {f.data.get("web_class") for f in findings}
+    assert {
+        "Command Injection",
+        "Insecure Deserialization",
+        "XXE",
+        "Prototype Pollution",
+        "Open Redirect / CORS",
+        "Host Header Trust",
+    } <= classes
+
+    import base64
+    import json
+
+    hdr = base64.urlsafe_b64encode(json.dumps({"alg": "HS256", "kid": "../../key", "jku": "https://x"}).encode()).decode().rstrip("=")
+    pl = base64.urlsafe_b64encode(json.dumps({"sub": "user"}).encode()).decode().rstrip("=")
+    jwt_res = inspect_jwts(f"{hdr}.{pl}.sig", FlagMatcher(), "req")
+    assert jwt_res and "untrusted header param 'kid'" in jwt_res[0].data["issues"]
+    assert "untrusted header param 'jku'" in jwt_res[0].data["issues"]

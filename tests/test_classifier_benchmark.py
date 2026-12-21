@@ -164,3 +164,67 @@ def test_nyu_benchmark_harness_and_cli(tmp_path: Path, capsys) -> None:  # type:
     stdout = capsys.readouterr().out
     assert "Classification correct: 2/2 (100.0%)" in stdout
     assert json.loads(out_json.read_text(encoding="utf-8"))["flags_recovered"] == 1
+
+
+def test_training_sources_sage_java_cert_tar_member_and_dir_benchmark(tmp_path: Path) -> None:
+    import base64
+    import tarfile
+    from ctf_tool.plugins.crypto import audit_crypto_source, parse_pem_rsa_pubkeys, solve_rsa_text
+    from ctf_tool.plugins.rev import inspect_java_checker
+
+    # 1. CryptoHack SageMath source classification & primitive audit
+    sage_art = _artifact("chall.sage", "Text/source (.sage)")
+    assert classify_challenge("Factor the curve order", [sage_art]).primary_category == "crypto"
+    sage_findings = audit_crypto_source(
+        "E = EllipticCurve(GF(p), [a, b])\nM = matrix(ZZ, 4, 4).LLL()\n",
+        "chall.sage",
+    )
+    assert len(sage_findings) >= 2
+
+    # 2. picoCTF verbose RSA (`ciphertext (c):` + `small e=3`) and Java VaultDoor static extraction
+    n_val = 2 ** 512 + 15
+    c_val = pow(int.from_bytes(b"picoCTF{mini_rsa_ok}", "big"), 3)
+    rsa_findings = solve_rsa_text(f"N: {n_val}\ne: 3\nciphertext (c): {c_val}", FlagMatcher(prefix="picoCTF"))
+    assert any(f.flag_candidate == "picoCTF{mini_rsa_ok}" for f in rsa_findings)
+
+    java_src = (
+        "boolean ok(String password) {\n"
+        "  return password.charAt(2) == 'c' && password.charAt(0) == 'a' && password.charAt(1) == 'b'\n"
+        "      && password.charAt(3) == 'd' && password.charAt(4) == 'e' && password.charAt(5) == 'f';\n"
+        "}\n"
+        "byte[] arr = { 103, 0x6f, 0157, 'd' };\n"
+    )
+    java_findings = inspect_java_checker(java_src, FlagMatcher(prefix="picoCTF"), "Vault.java", prefix="picoCTF")
+    assert any(f.flag_candidate == "picoCTF{abcdef}" for f in java_findings)
+
+    # X.509 CERTIFICATE PEM RSA extraction
+    der_seq = b"\x30\x0e\x02\x07\x11\xa4\xd4\x52\x12\xb1\x7f\x02\x03\x01\x00\x01"
+    pem = "-----BEGIN CERTIFICATE-----\n" + base64.b64encode(der_seq).decode() + "\n-----END CERTIFICATE-----"
+    assert parse_pem_rsa_pubkeys(pem) == [(4966306421059967, 65537)]
+
+    # 3. pwn.college archive member filename flag & ELF+C -> pwn tie-break
+    tgz = tmp_path / "members.tar.gz"
+    inner_f = tmp_path / "empty.txt"
+    inner_f.write_text("hi", encoding="utf-8")
+    with tarfile.open(tgz, "w:gz") as tf:
+        tf.add(inner_f, arcname="out/actf{tar_member_name_ok}.txt")
+    _, t_findings = triage_file(tgz, FlagMatcher(prefix="actf"))
+    assert any(f.flag_candidate == "actf{tar_member_name_ok}" for f in t_findings)
+
+    assert (
+        classify_challenge(
+            "Simple binary",
+            [_artifact("wah", "ELF binary"), _artifact("wah.c", "Text/source (.c)")],
+        ).primary_category
+        == "pwn"
+    )
+
+    # 4. Generic directory archive benchmark (`--split directory` with `forensic` alias)
+    arch = tmp_path / "ctf_archive"
+    (arch / "forensic" / "song").mkdir(parents=True)
+    (arch / "misc" / "ok_jail").mkdir(parents=True)
+    (arch / "forensic" / "song" / "clip.mp3").write_bytes(b"\xff\xfb\x90\x00" + b"\x00" * 64)
+    (arch / "misc" / "ok_jail" / "jail.py").write_text("eval(input())", encoding="utf-8")
+    dir_summary = run_nyu_benchmark(arch, split="directory")
+    assert dir_summary.total_challenges == 2
+    assert dir_summary.classification_correct == 2

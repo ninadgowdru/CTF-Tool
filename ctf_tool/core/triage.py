@@ -94,6 +94,10 @@ def detect_magic(data: bytes, path: Path | None = None) -> str:
         return "Matroska/WebM video"
     if len(data) >= 12 and data[8:12] in (b"\x4d\x3c\x2b\x1a", b"\x1a\x2b\x3c\x4d") and data[:4] != b"\x0a\x0d\x0d\x0a":
         return "PCAPNG capture (tampered header)"
+    if len(data) >= 26 and data[:2] == b"BM" and int.from_bytes(data[14:18], "little") in (12, 40, 52, 56, 108, 124):
+        return "BMP image"
+    if len(data) >= 4 and data[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        return "MP3 audio (MPEG frame)"
     if data[:4] == b"\xca\xfe\xba\xbe" and len(data) >= 8:
         nfat_or_minor = int.from_bytes(data[4:8], "big")
         return "Mach-O universal binary" if 1 <= nfat_or_minor <= 20 else "Java .class bytecode"
@@ -125,7 +129,7 @@ def detect_magic(data: bytes, path: Path | None = None) -> str:
             return "Email message (.eml)"
         if suffix == ".rdef" or "resource(" in sample_text[:200]:
             return "BeOS resource file (.rdef)"
-        if suffix in {".py", ".js", ".c", ".cpp", ".html", ".json", ".txt", ".md"}:
+        if suffix in {".py", ".sage", ".js", ".c", ".cpp", ".html", ".json", ".txt", ".md"}:
             return f"Text/source ({suffix})"
         return "ASCII/UTF-8 text"
     return "Binary/unknown data"
@@ -343,5 +347,19 @@ def triage_file(path: Path, matcher: FlagMatcher) -> tuple[FileArtifact, list[Fi
                 artifact_path=str(path),
             )
         )
+
+    for entry in list(metadata.get("zip_entries", [])) + list(metadata.get("tar_entries", [])):  # type: ignore[arg-type]
+        ename = str(entry.get("name", ""))
+        for eflag in matcher.find_flags(ename):
+            findings.append(
+                Finding(
+                    plugin="triage",
+                    title="Flag match in archive member filename",
+                    detail=f"{path.name}: {ename}",
+                    confidence="high",
+                    flag_candidate=eflag,
+                    artifact_path=str(path),
+                )
+            )
 
     return artifact, findings

@@ -149,15 +149,20 @@ def _scan_xor_and_crib(
         if len(crib) < 4 or len(blob) < len(crib) + 4:
             continue
         for idx in range(0, len(blob) - len(crib)):
-            key_cand = bytes(blob[idx + j] ^ crib[j] for j in range(len(crib)))
-            if len(blob) > 512 and not all(32 <= b <= 126 for b in key_cand):
+            slc = blob[idx : idx + len(crib)]
+            if len(set(slc)) < 3:
+                continue
+            key_cand = bytes(slc[j] ^ crib[j] for j in range(len(crib)))
+            if key_cand[: len(pfx)] == crib[: len(pfx)]:
+                continue
+            if not all(32 <= b <= 126 for b in key_cand):
                 continue
             klen = len(crib)
             window = blob[idx : min(len(blob), idx + 96)]
             dec = bytes(b ^ key_cand[i % klen] for i, b in enumerate(window))
             for fl in matcher.find_flags_bytes(dec):
                 inner = fl.split("{", 1)[1][:-1] if "{" in fl else ""
-                if len(blob) > 512 and (len(inner) < 8 or not re.fullmatch(r"[A-Za-z0-9_-]{8,96}", inner)):
+                if len(inner) < 4 or not re.fullmatch(r"[A-Za-z0-9_!?\-.]{4,96}", inner):
                     continue
                 if fl not in seen_flags and _is_plausible_xored_flag(fl, strict_prefix=False):
                     seen_flags.add(fl)
@@ -1209,6 +1214,61 @@ def _inspect_native_binary(
     return findings
 
 
+def inspect_java_checker(text: str, matcher: FlagMatcher, source: str, prefix: str | None = None) -> list[Finding]:
+    """Extract static passwords from Java flag checkers (.equals, charAt(i)==ch, byte arrays)."""
+    findings: list[Finding] = []
+    candidates: list[tuple[str, str]] = []
+
+    for eq_m in re.finditer(r"""\b(?:password|input|flag|key)\s*\.equals\(\s*"([^"\r\n]{4,128})"\s*\)""", text):
+        candidates.append(("Java .equals()", eq_m.group(1)))
+
+    char_hits = re.findall(r"""charAt\(\s*(\d+)\s*\)\s*==\s*'([^'\r\n])'""", text)
+    if len(char_hits) >= 6:
+        idx_map = {int(idx): ch for idx, ch in char_hits}
+        max_idx = max(idx_map)
+        if max_idx <= 256:
+            rebuilt = "".join(idx_map.get(i, "?") for i in range(max_idx + 1))
+            candidates.append(("Java charAt() reconstruction", rebuilt))
+
+    byte_arr_re = re.compile(r"byte\s*\[\s*\]\s*\w+\s*=\s*(?:new\s+byte\s*\[\s*\]\s*)?\{([^}]{8,4096})\}", re.DOTALL)
+    for arr_m in byte_arr_re.finditer(text):
+        tokens = [t.strip() for t in arr_m.group(1).split(",") if t.strip()]
+        vals: list[int] = []
+        ok = True
+        for tok in tokens:
+            if len(tok) == 3 and tok.startswith("'") and tok.endswith("'"):
+                vals.append(ord(tok[1]))
+            elif tok.startswith(("0x", "0X")):
+                vals.append(int(tok, 16) & 0xFF)
+            elif len(tok) > 1 and tok.startswith("0") and all("0" <= c <= "7" for c in tok):
+                vals.append(int(tok, 8) & 0xFF)
+            elif re.fullmatch(r"-?\d+", tok):
+                vals.append(int(tok) & 0xFF)
+            else:
+                ok = False
+                break
+        if ok and len(vals) >= 6 and all(32 <= v <= 126 for v in vals):
+            candidates.append(("Java byte[] literal array", bytes(vals).decode("ascii")))
+
+    pfx = prefix or "picoCTF"
+    for method, val in candidates:
+        direct = matcher.find_flags(val)
+        wrapped = val if direct else f"{pfx}{{{val}}}"
+        wrapped_flags = matcher.find_flags(wrapped) if "?" not in val else []
+        flag_hit = direct[0] if direct else (wrapped_flags[0] if wrapped_flags else None)
+        findings.append(
+            Finding(
+                plugin="rev",
+                title=f"Recovered password via {method}",
+                detail=f"{source}: `{val}`" + (f" -> `{flag_hit}`" if flag_hit else ""),
+                confidence="high" if flag_hit else "medium",
+                flag_candidate=flag_hit,
+                artifact_path=source,
+            )
+        )
+    return findings
+
+
 class RevPlugin(BasePlugin):
     """Static RE analyzer: ELF/PE/Mach-O, .NET, Python .pyc, Java .class/.jar, Android DEX/APK, WASM, stack-strings, and rodata XOR."""
 
@@ -1225,7 +1285,7 @@ class RevPlugin(BasePlugin):
                 tok in a.magic_type
                 for tok in ("ELF", "PE/", "Mach-O", "Python bytecode", "Java .class", "WebAssembly", "Android DEX", "Lua bytecode", "Hermes bytecode", "Godot", "Intel HEX", "ZIP")
             )
-            or a.path.suffix.lower() in {".c", ".cpp", ".py", ".s", ".asm", ".apk", ".jar", ".pyc", ".wasm", ".dex", ".class", ".luac", ".pck", ".hex"}
+            or a.path.suffix.lower() in {".c", ".cpp", ".py", ".s", ".asm", ".java", ".apk", ".jar", ".pyc", ".wasm", ".dex", ".class", ".luac", ".pck", ".hex"}
             for a in ctx.artifacts
         )
 
@@ -1259,9 +1319,11 @@ class RevPlugin(BasePlugin):
                 findings.extend(inspect_intel_hex(artifact.path.read_bytes(), matcher, str(artifact.path)))
             elif "ZIP" in mtype or sfx in {".apk", ".jar"}:
                 findings.extend(_inspect_zip_bytecode(artifact.path, matcher))
-            elif sfx in {".c", ".cpp", ".py", ".s", ".asm", ".txt"} and artifact.size <= 512 * 1024:
+            elif sfx in {".c", ".cpp", ".py", ".s", ".asm", ".java", ".txt"} and artifact.size <= 512 * 1024:
                 txt = artifact.path.read_text(encoding="utf-8", errors="ignore")
                 findings.extend(extract_byte_arrays(txt, matcher, artifact.path.name))
+                if sfx == ".java":
+                    findings.extend(inspect_java_checker(txt, matcher, str(artifact.path), prefix=ctx.flag_prefix))
 
         return PluginResult(
             plugin_name=self.name,

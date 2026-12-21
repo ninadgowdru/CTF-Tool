@@ -86,6 +86,48 @@ _WEB_SOURCE_RULES: tuple[tuple[str, str, re.Pattern[str], str, str], ...] = (
         "low",
         "Enforce server-side object ownership / role checks before returning or modifying records by ID.",
     ),
+    (
+        "Command Injection",
+        "Potential OS command execution sink with dynamic/request input",
+        re.compile(r"""(?:(?:os\.system|os\.popen|subprocess\.(?:run|Popen|call|check_output))\s*\([^)]*(?:request\.|req\.|f['"]|\+|shell\s*=\s*True)|(?:shell_exec|passthru|system|exec)\s*\([^)]*\$_(?:GET|POST|REQUEST))"""),
+        "high",
+        "Avoid shell=True and pass argument lists directly to subprocess with strict allowlisted inputs.",
+    ),
+    (
+        "Insecure Deserialization",
+        "Unsafe deserialization of potentially untrusted data",
+        re.compile(r"""(?:pickle\.loads?\s*\(|yaml\.load\s*\([^)]*(?!SafeLoader)|unserialize\s*\(\s*\$_(?:GET|POST|COOKIE|REQUEST)|ObjectInputStream\b)"""),
+        "high",
+        "Use safe data formats (JSON), yaml.safe_load(), or HMAC-signed/type-restricted deserializers.",
+    ),
+    (
+        "XXE",
+        "XML parser without explicit external entity / DTD hardening",
+        re.compile(r"""(?:lxml\.etree\.(?:XMLParser|fromstring|parse)|xml\.dom\.minidom\.parse|DocumentBuilderFactory\.newInstance|simplexml_load_string)"""),
+        "medium",
+        "Disable DTDs and external entities (`defusedxml` in Python or `disallow-doctype-decl` in Java/PHP).",
+    ),
+    (
+        "Prototype Pollution",
+        "Dynamic JS object property/merge assignment without __proto__ guard",
+        re.compile(r"""(?:Object\.assign\s*\(\s*\{\}\s*,|for\s*\([^)]*\bin\b[^)]*\)[^{]*\{[^}]*\[\s*\w+\s*\]\s*=|\[\s*req\.(?:body|query|params)\.\w+\s*\])"""),
+        "medium",
+        "Reject `__proto__`, `constructor`, and `prototype` keys or use `Object.create(null)` / `Map` for untrusted keys.",
+    ),
+    (
+        "Open Redirect / CORS",
+        "Unvalidated redirect target or permissive credentialed CORS header",
+        re.compile(r"""(?:redirect\(\s*(?:request|req)\.(?:args|query|form|params)|Access-Control-Allow-Credentials['":\s]+true)""", re.IGNORECASE),
+        "medium",
+        "Validate redirect targets against relative paths or allowlisted origins, and avoid wildcard/reflected CORS with credentials.",
+    ),
+    (
+        "Host Header Trust",
+        "Trusted Host / X-Forwarded-Host header used in URL/reset generation",
+        re.compile(r"""(?:request\.headers\.get\(\s*['"](?:Host|X-Forwarded-Host)['"]|req\.headers\[['"](?:host|x-forwarded-host)['"]\]|\$_SERVER\[['"](?:HTTP_HOST|HTTP_X_FORWARDED_HOST)['"]\])"""),
+        "low",
+        "Use a configured canonical server hostname instead of trusting incoming Host/X-Forwarded-Host headers.",
+    ),
 )
 
 
@@ -117,6 +159,9 @@ def inspect_jwts(text: str, matcher: FlagMatcher, source: str) -> list[Finding]:
         issues: list[str] = []
         if alg.lower() == "none":
             issues.append("alg=none")
+        for hdr_key in ("kid", "jku", "x5u"):
+            if hdr_key in header:
+                issues.append(f"untrusted header param '{hdr_key}'")
         if "exp" not in payload:
             issues.append("missing exp")
         flags = matcher.find_flags(json.dumps(payload))
@@ -308,6 +353,14 @@ class WebPlugin(BasePlugin):
                         status, headers, body = _passive_http_fetch(ctx.url)
                         missing = [h for h in _SEC_HEADERS if h.lower() not in {k.lower() for k in headers}]
                         server = headers.get("Server", headers.get("server", ""))
+                        h_low = {k.lower(): v for k, v in headers.items()}
+                        if h_low.get("access-control-allow-origin") == "*" and h_low.get("access-control-allow-credentials", "").lower() == "true":
+                            missing.append("CORS wildcard+credentials conflict")
+                        set_cookie = h_low.get("set-cookie", "")
+                        if set_cookie and "httponly" not in set_cookie.lower():
+                            missing.append("Set-Cookie missing HttpOnly")
+                        if set_cookie and "samesite" not in set_cookie.lower():
+                            missing.append("Set-Cookie missing SameSite")
                         findings.append(
                             Finding(
                                 plugin=self.name,

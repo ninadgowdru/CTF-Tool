@@ -9,10 +9,14 @@ from ctf_tool.core.models import FileArtifact
 
 _KEYWORD_WEIGHTS: dict[str, tuple[tuple[str, float], ...]] = {
     "crypto": (
-        ("rsa", 3.0), ("aes", 3.0), ("xor", 2.5), ("cipher", 2.5), ("encrypt", 2.0),
-        ("decrypt", 2.0), ("modulus", 3.0), ("prime", 2.0), ("elliptic", 3.0),
-        ("ecdsa", 3.0), ("lcg", 3.0), ("prng", 2.5), ("hash", 2.0), ("md5", 2.5),
-        ("sha256", 2.5), ("base64", 1.5), ("padding oracle", 3.0), ("ecb", 2.5),
+        ("rsa", 3.0), ("aes", 3.0), ("xor", 2.5), ("cipher", 2.5), ("ciphertext", 3.0),
+        ("encrypt", 2.0), ("decrypt", 2.0), ("modulus", 3.0), ("prime", 2.0),
+        ("rot13", 3.5), ("caesar", 3.5), ("substitution", 3.0), ("vigenere", 3.5),
+        ("elliptic", 3.0), ("ellipticcurve", 3.5), ("ecdsa", 3.0), ("lcg", 3.0), ("prng", 2.5), ("hash", 2.0),
+        ("md5", 2.5), ("sha256", 2.5), ("base64", 1.5), ("padding oracle", 3.0),
+        ("ecb", 2.5), ("certificate", 2.5), ("getprime", 3.0), ("bytes_to_long", 3.0),
+        ("legendre_symbol", 3.5), ("polynomialring", 3.5), ("small_roots", 3.5), (".lll(", 3.5),
+        ("zmod(", 3.0), ("gf(", 2.5),
     ),
     "forensics": (
         ("pcap", 3.5), ("pcapng", 4.0), ("wireshark", 3.5), ("packet", 2.5), ("stego", 3.0),
@@ -43,6 +47,8 @@ _KEYWORD_WEIGHTS: dict[str, tuple[tuple[str, float], ...]] = {
         ("heap", 3.0), ("tcache", 3.5), ("uaf", 3.5), ("use-after-free", 3.5),
         ("libc", 3.0), ("pwntools", 3.0), ("nc ", 2.0), ("pwn", 3.5),
         ("exploit", 2.5), ("overflow", 2.5), ("segfault", 2.5),
+        ("setresgid", 3.0), ("gets(", 3.0), ("strcpy(", 2.5), ("malloc(", 2.0),
+        ("instancer", 2.0),
     ),
     "osint": (
         ("osint", 4.0), ("geolocation", 3.5), ("exif", 3.0), ("gps", 3.0),
@@ -52,7 +58,9 @@ _KEYWORD_WEIGHTS: dict[str, tuple[tuple[str, float], ...]] = {
     ),
     "misc": (
         ("brainfuck", 3.5), ("esoteric", 3.0), ("qr", 3.0), ("barcode", 3.0),
-        ("jail", 3.0), ("sandbox", 2.0), ("bash", 2.0), ("powershell", 2.5),
+        ("jail", 3.5), ("pyjail", 3.5), ("nsjail", 3.5), ("sandbox", 2.0),
+        ("eval(", 2.0), ("exec(", 2.0), ("blacklist", 2.5), ("whitelist", 2.5),
+        ("gdb", 2.5), ("calculator", 2.5), ("bash", 2.0), ("powershell", 2.5),
         ("nmap", 2.5), ("puzzle", 2.0), ("maze", 2.0), ("game", 2.0),
     ),
 }
@@ -114,12 +122,12 @@ def classify_challenge(
         if any(t in m for t in ("pcap", "sqlite", "disk/filesystem", "matroska", "mp4/", "avi video", "pdf document")):
             scores["forensics"] += 4.0
             signals.append(f"file:{art.magic_type}->forensics")
-        elif any(t in m for t in ("png", "wav", "gif", "bmp", "beos resource")):
+        elif any(t in m for t in ("png", "wav", "gif", "bmp", "mp3", "flac", "ogg", "beos resource")):
             scores["forensics"] += 3.5
             signals.append(f"file:{art.magic_type}->forensics")
         elif "jpeg" in m or "tiff" in m or "webp" in m:
-            scores["forensics"] += 2.5
-            scores["osint"] += 2.5
+            scores["forensics"] += 3.0
+            scores["osint"] += 2.0
             signals.append(f"file:{art.magic_type}->forensics/osint")
         elif "intel hex" in m:
             scores["rev"] += 4.0
@@ -131,6 +139,9 @@ def classify_challenge(
         elif any(t in m for t in ("python bytecode", "java .class", "webassembly", "android dex", "lua", "hermes", "godot")):
             scores["rev"] += 4.0
             signals.append(f"file:{art.magic_type}->rev")
+        elif sfx in {".apk", ".jar", ".class", ".dex", ".java", ".s", ".asm", ".pyc", ".wasm", ".luac", ".pck"}:
+            scores["rev"] += 3.5
+            signals.append(f"ext:{sfx}->rev")
         elif sfx in {".php", ".js", ".ts", ".jsx", ".tsx"}:
             scores["web"] += 3.0
             signals.append(f"ext:{sfx}->web")
@@ -138,9 +149,12 @@ def classify_challenge(
             scores["web"] += 1.5
             signals.append(f"ext:{sfx}->web")
         elif sfx == ".c" or sfx == ".cpp":
-            scores["pwn"] += 2.5
-            scores["rev"] += 2.0
+            scores["pwn"] += 3.0 if has_native_bin else 2.5
+            scores["rev"] += 1.5
             signals.append(f"ext:{sfx}->pwn/rev")
+        elif sfx == ".sage":
+            scores["crypto"] += 4.0
+            signals.append("ext:.sage->crypto")
         elif sfx == ".py":
             scores["crypto"] += 2.0
             scores["web"] += 1.0
@@ -148,6 +162,10 @@ def classify_challenge(
         elif sfx in {".eml"}:
             scores["osint"] += 3.5
             signals.append("ext:.eml->osint")
+
+        if any(tok in art.path.name.lower() for tok in ("libc.so", "ld-2.", "ld-linux")) or art.path.name == ".init":
+            scores["pwn"] += 3.5
+            signals.append("pwn_env_bundle->pwn")
 
         if sfx in {".pcap", ".pcapng", ".cap", ".img", ".dd", ".raw", ".vmdk", ".mem", ".vmem", ".dmp", ".rdef"}:
             scores["forensics"] += 3.5
@@ -161,6 +179,13 @@ def classify_challenge(
         elif is_text_like and art.strings_preview and re.fullmatch(r"[A-Za-z0-9+/=_-]{32,}", art.strings_preview[0]):
             scores["crypto"] += 3.5
             signals.append("b64_text->crypto")
+
+        if ".exe." in art.path.name.lower() or sfx == ".exe":
+            scores["rev"] += 3.5
+            signals.append("ext:.exe->rev")
+        if "jail" in art.path.name.lower():
+            scores["misc"] += 4.0
+            signals.append("name:jail->misc")
 
         if "archive_error" in art.metadata:
             scores["forensics"] += 4.0
@@ -189,6 +214,14 @@ def classify_challenge(
             ):
                 scores["web"] += 4.0
                 signals.append("archive_entries->web")
+            elif any(n.endswith((".dex", ".class")) or n == "androidmanifest.xml" for n in entry_names):
+                scores["rev"] += 4.5
+                signals.append("archive_entries->rev")
+            elif any(n.endswith(".sage") for n in entry_names) or (
+                any(n.endswith(".py") for n in entry_names) and any("output" in n or "cipher" in n or "gcm" in n for n in entry_names)
+            ):
+                scores["crypto"] += 4.5
+                signals.append("archive_entries->crypto")
 
     ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
     primary = ranked[0][0] if ranked and ranked[0][1] > 0 else "misc"

@@ -341,9 +341,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_kb_sync.add_argument("--allow-network", action="store_true")
     p_kb_sync.set_defaults(func=_cmd_kb_sync_github)
 
-    p_bench = sub.add_parser("benchmark", help="Evaluate classifier, triage, and plugins on NYU_CTF_Bench")
-    p_bench.add_argument("path", help="Local path to NYU_CTF_Bench repository")
-    p_bench.add_argument("--split", default="development", choices=["development", "test"], help="Dataset split to evaluate")
+    p_bench = sub.add_parser("benchmark", help="Evaluate classifier, triage, and plugins on NYU_CTF_Bench or directory archives")
+    p_bench.add_argument("path", help="Local path to NYU_CTF_Bench or category-structured archive")
+    p_bench.add_argument("--split", default="development", choices=["development", "test", "directory"], help="Dataset format/split")
     p_bench.add_argument("-c", "--categories", help="Comma-separated category filter")
     p_bench.add_argument("--limit", type=int, help="Maximum challenges to evaluate")
     p_bench.add_argument("--json", action="store_true", help="Print full JSON summary to stdout")

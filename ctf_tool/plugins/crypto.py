@@ -717,9 +717,9 @@ def _phi_from_factors(factors: list[int]) -> int:
 
 
 def parse_pem_rsa_pubkeys(text: str) -> list[tuple[int, int]]:
-    """Extract (n, e) pairs from PEM PKCS#1 or X.509 SubjectPublicKeyInfo RSA keys."""
+    """Extract (n, e) pairs from PEM PKCS#1, SubjectPublicKeyInfo, or X.509 CERTIFICATE blocks."""
     pem_re = re.compile(
-        r"-----BEGIN (?:RSA )?PUBLIC KEY-----(.*?)-----END (?:RSA )?PUBLIC KEY-----",
+        r"-----BEGIN (?:(?:RSA )?PUBLIC KEY|CERTIFICATE)-----(.*?)-----END (?:(?:RSA )?PUBLIC KEY|CERTIFICATE)-----",
         re.DOTALL,
     )
     keys: list[tuple[int, int]] = []
@@ -729,7 +729,7 @@ def parse_pem_rsa_pubkeys(text: str) -> list[tuple[int, int]]:
             der = base64.b64decode(b64)
         except (binascii.Error, ValueError):
             continue
-        # Scan ASN.1 DER INTEGER (0x02) tags for large modulus (>128 bits) followed by small exponent
+        # Scan ASN.1 DER INTEGER (0x02) tags (also unwrap OCTET/BIT STRING sequences naturally)
         ints: list[int] = []
         pos = 0
         while pos + 2 < len(der):
@@ -752,9 +752,14 @@ def parse_pem_rsa_pubkeys(text: str) -> list[tuple[int, int]]:
             else:
                 pos += 1
         for i in range(len(ints) - 1):
-            if ints[i].bit_length() >= 128 and 2 <= ints[i + 1] <= 0x1000001:
+            if ints[i].bit_length() >= 32 and ints[i + 1] in (3, 5, 17, 257, 65537):
                 keys.append((ints[i], ints[i + 1]))
                 break
+        else:
+            for i in range(len(ints) - 1):
+                if ints[i].bit_length() >= 128 and 2 <= ints[i + 1] <= 0x1000001:
+                    keys.append((ints[i], ints[i + 1]))
+                    break
     return keys
 
 
@@ -792,14 +797,42 @@ def solve_rsa_text(text: str, matcher: FlagMatcher, allow_network: bool = False)
         val = _parse_int(match.group(3))
         vars_found.setdefault(key, []).append(val)
 
+    verbose_re = re.compile(
+        r"\b(?:(modulus)|(public\s+exponent)|(ciphertext))\b\s*(?:\([nec]\))?\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)",
+        re.IGNORECASE,
+    )
+    for match in verbose_re.finditer(text):
+        k = "n" if match.group(1) else ("e" if match.group(2) else "c")
+        val = _parse_int(match.group(4))
+        if val not in vars_found.get(k, []):
+            vars_found.setdefault(k, []).append(val)
+
     for pem_n, pem_e in parse_pem_rsa_pubkeys(text):
         vars_found.setdefault("n", []).append(pem_n)
         vars_found.setdefault("e", []).append(pem_e)
 
-    if "c" not in vars_found:
-        return []
-
     findings: list[Finding] = []
+    if "c" not in vars_found:
+        if "n" in vars_found:
+            n_only = vars_found["n"][0]
+            if 16 <= n_only.bit_length() <= 80:
+                p_f = _pollard_rho(n_only)
+                if p_f and n_only % p_f == 0:
+                    q_f = n_only // p_f
+                    lo, hi = sorted((p_f, q_f))
+                    cand = matcher.find_flags(f"{lo},{hi}")
+                    findings.append(
+                        Finding(
+                            plugin="crypto",
+                            title="RSA modulus factored without ciphertext",
+                            detail=f"n={n_only} -> p={lo}, q={hi}",
+                            confidence="medium",
+                            flag_candidate=cand[0] if cand else None,
+                            data={"n": str(n_only), "p": str(lo), "q": str(hi)},
+                        )
+                    )
+        return findings
+
     es = vars_found.get("e", [])
     cs = vars_found["c"]
     ns = vars_found.get("n", [])
@@ -910,7 +943,8 @@ def solve_rsa_text(text: str, matcher: FlagMatcher, allow_network: bool = False)
 
     # 7. Small e root (c + k*n)
     if 1 < e <= 17:
-        for k in range(0, 100):
+        k_limit = 10000 if e <= 3 else 100
+        for k in range(0, k_limit):
             root, exact = _integer_nth_root(c + k * n, e)
             if exact and record_plaintext(f"small e={e} root (k={k})", root):
                 return findings
@@ -1186,7 +1220,12 @@ def crib_xor_prefix(data: bytes, prefix: str | None, matcher: FlagMatcher) -> li
     findings: list[Finding] = []
     seen_keys: set[bytes] = set()
     for offset in range(0, len(data) - len(crib) + 1):
-        key_cand = bytes(data[offset + i] ^ crib[i] for i in range(len(crib)))
+        slc = data[offset : offset + len(crib)]
+        if len(set(slc)) < 3:
+            continue
+        key_cand = bytes(slc[i] ^ crib[i] for i in range(len(crib)))
+        if key_cand[: len(prefix)] == crib[: len(prefix)]:
+            continue
         # Test key length = len(crib) or any cyclic rotation
         for klen in range(len(crib), min(16, len(data)) + 1):
             if klen != len(crib):
@@ -1274,6 +1313,53 @@ def solve_ecdsa_nonce_reuse(text: str) -> list[Finding]:
             data={"k": str(k), "d": str(d)},
         )
     ]
+
+
+_CRYPTO_SRC_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "Elliptic Curve Cryptography (ECC)",
+        re.compile(r"\b(?:EllipticCurve|ECDSA|ecdsa|Point|multiply|point_add|GF\(|Zmod\()"),
+        "Check curve order smoothness (Pohlig-Hellman), p == order (Smart's attack), invalid-curve points, and reused signature nonces.",
+    ),
+    (
+        "Lattice / Coppersmith Construction",
+        re.compile(r"(?:PolynomialRing|small_roots|\.LLL\(|\.BKZ\(|IntegerLattice|matrix\s*\()"),
+        "Model linear relations / small unknown roots with LLL reduction or Coppersmith's univariate/multivariate bounds.",
+    ),
+    (
+        "Number-Theoretic / RSA / Quadratic Residuosity",
+        re.compile(r"\b(?:getPrime|bytes_to_long|long_to_bytes|legendre_symbol|kronecker|CRT|crt|isPrime|nextPrime)\b"),
+        "Audit prime generation bit-size/bounds, leaked partial bits, multiplicative homomorphisms, and modulus reuse.",
+    ),
+    (
+        "PRNG / Stream State Construction",
+        re.compile(r"(?:\brandom\.(?:getrandbits|randint|randrange|seed)\b|\bRandom\s*\(|\bMT19937\b)"),
+        "Mersenne Twister / Python `random` is non-cryptographic; 624 32-bit outputs or timestamp seeding allow full state recovery.",
+    ),
+    (
+        "Symmetric / AEAD Mode Construction",
+        re.compile(r"\b(?:AES\.new|MODE_ECB|MODE_CBC|MODE_CTR|MODE_GCM|ChaCha20|GHASH)\b"),
+        "Verify unique nonces per key (CTR/GCM), padding oracle resistance (CBC), and independence across block boundaries (ECB).",
+    ),
+)
+
+
+def audit_crypto_source(blob: str, source: str) -> list[Finding]:
+    """Identify cryptographic primitives and attack surfaces in Python/Sage challenge source."""
+    if not source.endswith((".py", ".sage", ".txt")) and "inline" not in source:
+        return []
+    findings: list[Finding] = []
+    for title, pat, advice in _CRYPTO_SRC_RULES:
+        if pat.search(blob):
+            findings.append(
+                Finding(
+                    plugin="crypto",
+                    title=f"Crypto source primitive: {title}",
+                    detail=f"[{source}] {advice}",
+                    confidence="info",
+                )
+            )
+    return findings
 
 
 def detect_ecb_blocks(blob: str, source: str) -> list[Finding]:
@@ -1505,14 +1591,16 @@ class CryptoPlugin(BasePlugin):
                                 )
                     break
 
-            # 3. Vigenere, RSA/Rabin, LCG, ECDSA, ECB, Hash & AES flaw checks
-            findings.extend(solve_vigenere(blob, matcher))
+            # 3. Vigenere, RSA/Rabin, LCG, ECDSA, ECB, Hash, AES & Source audits
+            if not source.endswith((".py", ".sage")) and "-----BEGIN " not in blob:
+                findings.extend(solve_vigenere(blob, matcher))
             findings.extend(solve_rsa_text(blob, matcher, allow_network=ctx.allow_network))
             findings.extend(solve_lcg_text(blob))
             findings.extend(solve_ecdsa_nonce_reuse(blob))
             findings.extend(detect_ecb_blocks(blob, source))
             findings.extend(identify_hashes(blob, source))
             findings.extend(audit_aes_mistakes(blob, source))
+            findings.extend(audit_crypto_source(blob, source))
 
         return PluginResult(
             plugin_name=self.name,
