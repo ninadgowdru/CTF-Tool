@@ -561,25 +561,57 @@ def inspect_gif(path: Path, matcher: FlagMatcher) -> list[Finding]:
 def inspect_pcapng(path: Path, matcher: FlagMatcher) -> list[Finding]:
     """Parse PCAPNG blocks (Interface Description + Enhanced Packet Blocks)."""
     data = path.read_bytes()
-    if len(data) < 28 or data[:4] != b"\x0a\x0d\x0d\x0a":
+    has_shb = len(data) >= 28 and data[:4] == b"\x0a\x0d\x0d\x0a"
+    tampered_shb = (
+        len(data) >= 28
+        and not has_shb
+        and data[8:12] in (b"\x4d\x3c\x2b\x1a", b"\x1a\x2b\x3c\x4d")
+    )
+    if not (has_shb or tampered_shb):
         return []
+    findings: list[Finding] = []
+    if tampered_shb:
+        findings.append(
+            Finding(
+                plugin="forensics",
+                title="Tampered PCAPNG Section Header magic detected",
+                detail=f"{path.name}: expected SHB 0x0a0d0d0a, got 0x{data[:4].hex()} with valid byte-order magic",
+                confidence="medium",
+                artifact_path=str(path),
+            )
+        )
+    endian = "<" if data[8:12] == b"\x4d\x3c\x2b\x1a" else ">"
     pos = 0
     linktype = 1
     packets: list[bytes] = []
 
     while pos + 12 <= len(data):
-        btype, blen = struct.unpack("<II", data[pos : pos + 8])
+        btype, blen = struct.unpack(f"{endian}II", data[pos : pos + 8])
         if blen < 12 or pos + blen > len(data):
             break
         body = data[pos + 8 : pos + blen - 4]
         pos += blen
         if btype == 0x00000001 and len(body) >= 2:  # Interface Description Block
-            linktype = struct.unpack("<H", body[:2])[0]
+            linktype = struct.unpack(f"{endian}H", body[:2])[0]
+        elif btype == 0x00000003 and len(body) >= 4:  # Simple Packet Block
+            packets.append(body[4:])
         elif btype == 0x00000006 and len(body) >= 20:  # Enhanced Packet Block
-            cap_len = struct.unpack("<I", body[12:16])[0]
+            cap_len = struct.unpack(f"{endian}I", body[12:16])[0]
             packets.append(body[20 : 20 + min(cap_len, len(body) - 20)])
 
-    return _analyze_packet_stream(packets, linktype, path, matcher, "PCAPNG")
+    findings.extend(_analyze_packet_stream(packets, linktype, path, matcher, "PCAPNG"))
+    for fl in matcher.find_flags_bytes(data):
+        findings.append(
+            Finding(
+                plugin="forensics",
+                title="Flag match inside PCAPNG capture bytes",
+                detail=f"{path.name}: `{fl}`",
+                confidence="high",
+                flag_candidate=fl,
+                artifact_path=str(path),
+            )
+        )
+    return findings
 
 
 def inspect_bmp_lsb(path: Path, matcher: FlagMatcher) -> list[Finding]:
@@ -689,8 +721,60 @@ def inspect_carved_embedded(path: Path, artifact: FileArtifact, matcher: FlagMat
                                         artifact_path=str(path),
                                     )
                                 )
-            except zipfile.BadZipFile:
+            except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError, ValueError):
                 pass
+    return findings
+
+
+def inspect_corrupted_zip(path: Path, artifact: FileArtifact, matcher: FlagMatcher) -> list[Finding]:
+    """Manually parse local PK\\x03\\x04 headers when standard zipfile raises errors."""
+    raw_entries = artifact.metadata.get("zip_raw_entries")
+    if not raw_entries:
+        return []
+    data = path.read_bytes()
+    findings: list[Finding] = []
+    extracted_names: list[str] = []
+    for entry in raw_entries[:30]:
+        off = int(entry["offset"])
+        nlen_hdr = struct.unpack("<HH", data[off + 26 : off + 30])
+        payload_start = off + 30 + nlen_hdr[0] + nlen_hdr[1]
+        csize = int(entry["compressed"])
+        method = int(entry["method"])
+        name = str(entry["name"])
+        extracted_names.append(name)
+        if csize <= 0 or payload_start + csize > len(data):
+            continue
+        comp = data[payload_start : payload_start + csize]
+        plain: bytes | None = None
+        if method == 0:
+            plain = comp
+        elif method == 8:
+            try:
+                plain = zlib.decompress(comp, -15)
+            except zlib.error:
+                plain = None
+        if plain is not None:
+            for fl in matcher.find_flags_bytes(plain):
+                findings.append(
+                    Finding(
+                        plugin="forensics",
+                        title=f"Flag recovered from raw ZIP local header ({name})",
+                        detail=f"{path.name}: `{fl}`",
+                        confidence="high",
+                        flag_candidate=fl,
+                        artifact_path=str(path),
+                    )
+                )
+    if extracted_names:
+        findings.append(
+            Finding(
+                plugin="forensics",
+                title="Raw ZIP local-header recovery scan",
+                detail=f"{path.name}: parsed {len(extracted_names)} local header(s): {extracted_names[:10]}",
+                confidence="info",
+                artifact_path=str(path),
+            )
+        )
     return findings
 
 
@@ -816,14 +900,14 @@ class ForensicsPlugin(BasePlugin):
 
         for artifact in ctx.artifacts:
             sfx = artifact.path.suffix.lower()
-            if "PNG" in artifact.magic_type:
-                findings.extend(inspect_png(artifact.path, matcher))
-            elif artifact.path.read_bytes()[:2] == b"BM" and sfx == ".bmp":
-                findings.extend(inspect_bmp_lsb(artifact.path, matcher))
-            elif "PCAPNG" in artifact.magic_type:
+            if "PCAPNG" in artifact.magic_type:
                 findings.extend(inspect_pcapng(artifact.path, matcher))
             elif "PCAP" in artifact.magic_type:
                 findings.extend(inspect_pcap(artifact.path, matcher))
+            elif "PNG" in artifact.magic_type:
+                findings.extend(inspect_png(artifact.path, matcher))
+            elif artifact.path.read_bytes()[:2] == b"BM" and sfx == ".bmp":
+                findings.extend(inspect_bmp_lsb(artifact.path, matcher))
             elif "WAV" in artifact.magic_type:
                 findings.extend(inspect_wav(artifact.path, matcher))
             elif "GIF" in artifact.magic_type:
@@ -834,7 +918,25 @@ class ForensicsPlugin(BasePlugin):
             if artifact.embedded_signatures:
                 findings.extend(inspect_carved_embedded(artifact.path, artifact, matcher, carve_dir=carve_dir))
 
-            if "SQLite" in artifact.magic_type or sfx in {".db", ".sqlite", ".img", ".dd", ".iso"}:
+            if "archive_error" in artifact.metadata:
+                findings.extend(inspect_corrupted_zip(artifact.path, artifact, matcher))
+
+            archive_entries = (
+                list(artifact.metadata.get("zip_entries", []))
+                + list(artifact.metadata.get("tar_entries", []))
+            )
+            if any("/.git/" in str(e.get("name", "")) or str(e.get("name", "")).startswith(".git/") or "/hooks/" in str(e.get("name", "")) for e in archive_entries):
+                findings.append(
+                    Finding(
+                        plugin="forensics",
+                        title="Git repository detected inside archive",
+                        detail=f"{artifact.path.name}: inspect reflog, commit history, dangling blobs (`git fsck --full`), and stash objects",
+                        confidence="medium",
+                        artifact_path=str(artifact.path),
+                    )
+                )
+
+            if "SQLite" in artifact.magic_type or "Disk/filesystem" in artifact.magic_type or sfx in {".db", ".sqlite", ".img", ".dd", ".iso"}:
                 findings.extend(inspect_disk_or_sqlite(artifact.path, matcher))
             elif sfx in {".dmp", ".vmem", ".mem"} or ("Binary" in artifact.magic_type and artifact.size >= 1_048_576):
                 findings.extend(inspect_memory_dump(artifact.path, matcher))

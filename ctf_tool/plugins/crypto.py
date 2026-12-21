@@ -1469,6 +1469,42 @@ class CryptoPlugin(BasePlugin):
                         xor_hits.extend(crib_xor_prefix(raw_hex, ctx.flag_prefix, matcher))
                     findings.extend(xor_hits)
 
+            # 2b. Base64-wrapped binary blob -> raw XOR / bit-rotation check
+            compact_blob = "".join(blob.split())
+            if len(compact_blob) >= 16 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", compact_blob):
+                padded_b64 = compact_blob + "=" * ((4 - len(compact_blob) % 4) % 4)
+                for fn in (base64.b64decode, base64.urlsafe_b64decode):
+                    try:
+                        decoded_raw = fn(padded_b64)
+                    except (binascii.Error, ValueError):
+                        continue
+                    if decoded_raw and _printable_ratio(decoded_raw.decode("latin-1")) < 0.85:
+                        preview = decoded_raw[:80].decode("latin-1", errors="replace")
+                        findings.append(
+                            Finding(
+                                plugin=self.name,
+                                title="Base64 decoded to mixed/binary payload",
+                                detail=f"[{source}] {len(decoded_raw)} bytes; head={preview!r}",
+                                confidence="info",
+                            )
+                        )
+                        findings.extend(solve_single_byte_xor(decoded_raw, matcher))
+                        for rot in range(1, 8):
+                            rotated = bytes(((b << rot) | (b >> (8 - rot))) & 0xFF for b in decoded_raw)
+                            rot_txt = rotated.decode("latin-1")
+                            rot_flags = matcher.find_flags(rot_txt)
+                            if rot_flags or _english_score(rot_txt) >= 0.75:
+                                findings.append(
+                                    Finding(
+                                        plugin=self.name,
+                                        title=f"Bit-rotated (rol {rot}) Base64 payload",
+                                        detail=f"[{source}] {rot_txt[:160]}",
+                                        confidence="high" if rot_flags else "medium",
+                                        flag_candidate=rot_flags[0] if rot_flags else None,
+                                    )
+                                )
+                    break
+
             # 3. Vigenere, RSA/Rabin, LCG, ECDSA, ECB, Hash & AES flaw checks
             findings.extend(solve_vigenere(blob, matcher))
             findings.extend(solve_rsa_text(blob, matcher, allow_network=ctx.allow_network))

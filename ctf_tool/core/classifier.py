@@ -1,0 +1,199 @@
+"""Heuristic Challenge Classifier mapping descriptions and file artifacts to CTF categories."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from ctf_tool.core.models import FileArtifact
+
+_KEYWORD_WEIGHTS: dict[str, tuple[tuple[str, float], ...]] = {
+    "crypto": (
+        ("rsa", 3.0), ("aes", 3.0), ("xor", 2.5), ("cipher", 2.5), ("encrypt", 2.0),
+        ("decrypt", 2.0), ("modulus", 3.0), ("prime", 2.0), ("elliptic", 3.0),
+        ("ecdsa", 3.0), ("lcg", 3.0), ("prng", 2.5), ("hash", 2.0), ("md5", 2.5),
+        ("sha256", 2.5), ("base64", 1.5), ("padding oracle", 3.0), ("ecb", 2.5),
+    ),
+    "forensics": (
+        ("pcap", 3.5), ("pcapng", 4.0), ("wireshark", 3.5), ("packet", 2.5), ("stego", 3.0),
+        ("steganography", 3.0), ("lsb", 3.0), ("memory", 2.5), ("volatility", 3.5),
+        ("disk", 2.5), ("harddrive", 3.5), ("hard drive", 3.5), ("filesystem", 2.5),
+        ("carve", 3.0), ("deleted", 2.0), ("corrupt", 2.5), ("malformed", 2.5),
+        ("broken", 2.0), ("autopsy", 3.5), ("git fsck", 4.0), ("rdef", 3.0),
+        ("evidence", 2.5), ("apt1", 3.0), ("wav", 2.5), ("audio", 2.0),
+        ("spectrogram", 3.0), ("usb", 2.0), ("dump", 2.0), ("forensic", 3.0),
+        ("sqlite", 2.0),
+    ),
+    "web": (
+        ("http://", 2.5), ("https://", 2.5), ("website", 3.0), ("webapp", 3.0),
+        ("web", 2.0), ("sql", 2.5), ("sqli", 3.5), ("xss", 3.5), ("ssti", 3.5),
+        ("ssrf", 3.5), ("jwt", 3.0), ("cookie", 2.5), ("session", 2.0),
+        ("flask", 2.5), ("php", 2.5), ("login", 2.0), ("admin", 1.5),
+        ("upload", 2.0), ("lfi", 3.5), ("path traversal", 3.0), ("html", 2.0),
+    ),
+    "rev": (
+        ("reverse", 3.0), ("reversing", 3.0), ("decompile", 3.0), ("ghidra", 3.0),
+        ("disassemble", 3.0), ("keygen", 3.0), ("crackme", 3.0), ("obfuscat", 2.5),
+        ("bytecode", 3.0), ("wasm", 3.0), ("apk", 3.0), ("android", 2.5),
+        (".pyc", 3.0), ("pyinstaller", 3.0), ("flag checker", 3.0), ("assembly", 2.5),
+    ),
+    "pwn": (
+        ("buffer overflow", 3.5), ("bof", 3.5), ("rop", 3.5), ("shellcode", 3.5),
+        ("format string", 3.5), ("canary", 3.0), ("aslr", 3.0), ("nx", 2.5),
+        ("heap", 3.0), ("tcache", 3.5), ("uaf", 3.5), ("use-after-free", 3.5),
+        ("libc", 3.0), ("pwntools", 3.0), ("nc ", 2.0), ("pwn", 3.5),
+        ("exploit", 2.5), ("overflow", 2.5), ("segfault", 2.5),
+    ),
+    "osint": (
+        ("osint", 4.0), ("geolocation", 3.5), ("exif", 3.0), ("gps", 3.0),
+        ("coordinates", 3.0), ("camera", 2.0), ("photo", 2.0), ("taken", 1.5),
+        ("where was", 3.0), ("which city", 3.0), ("social media", 3.0),
+        ("username", 2.5), ("whois", 3.0), ("wayback", 3.0), ("domain", 2.0),
+    ),
+    "misc": (
+        ("brainfuck", 3.5), ("esoteric", 3.0), ("qr", 3.0), ("barcode", 3.0),
+        ("jail", 3.0), ("sandbox", 2.0), ("bash", 2.0), ("powershell", 2.5),
+        ("nmap", 2.5), ("puzzle", 2.0), ("maze", 2.0), ("game", 2.0),
+    ),
+}
+
+
+@dataclass(slots=True)
+class ClassificationResult:
+    """Predicted CTF category, scores, and rationale signals."""
+
+    primary_category: str
+    scores: dict[str, float] = field(default_factory=dict)
+    signals: list[str] = field(default_factory=list)
+
+
+def classify_challenge(
+    text: str | None,
+    artifacts: list[FileArtifact],
+    url: str | None = None,
+) -> ClassificationResult:
+    """Classify a CTF challenge into a primary category using text and artifact signals."""
+    scores: dict[str, float] = {cat: 0.0 for cat in _KEYWORD_WEIGHTS}
+    signals: list[str] = []
+
+    corpus = (text or "").lower()
+    if corpus:
+        for cat, rules in _KEYWORD_WEIGHTS.items():
+            for kw, weight in rules:
+                if len(kw) <= 3 and kw.isalpha():
+                    hit = bool(re.search(rf"\b{re.escape(kw)}\b", corpus))
+                else:
+                    hit = kw in corpus
+                if hit:
+                    scores[cat] += weight
+                    signals.append(f"kw:{kw}->{cat}")
+
+    has_native_bin = any(
+        any(tok in a.magic_type.lower() for tok in ("elf", "pe/", "mach-o"))
+        for a in artifacts
+    )
+    if url:
+        low_url = url.lower()
+        if low_url.startswith(("http://", "https://")):
+            scores["web"] += 3.5
+            scores["osint"] += 1.0
+            signals.append("url->web")
+        elif low_url.startswith(("tcp://", "nc://", "remote://")):
+            if has_native_bin:
+                scores["pwn"] += 2.0
+                signals.append("remote_port+bin->pwn")
+        else:
+            scores["web"] += 2.0
+            signals.append("url->web")
+
+    for art in artifacts:
+        m = art.magic_type.lower()
+        sfx = art.path.suffix.lower()
+        is_text_like = "text" in m or "ascii" in m
+
+        if any(t in m for t in ("pcap", "sqlite", "disk/filesystem", "matroska", "mp4/", "avi video", "pdf document")):
+            scores["forensics"] += 4.0
+            signals.append(f"file:{art.magic_type}->forensics")
+        elif any(t in m for t in ("png", "wav", "gif", "bmp", "beos resource")):
+            scores["forensics"] += 3.5
+            signals.append(f"file:{art.magic_type}->forensics")
+        elif "jpeg" in m or "tiff" in m or "webp" in m:
+            scores["forensics"] += 2.5
+            scores["osint"] += 2.5
+            signals.append(f"file:{art.magic_type}->forensics/osint")
+        elif "intel hex" in m:
+            scores["rev"] += 4.0
+            signals.append("file:intel_hex->rev")
+        elif "elf" in m or "pe/" in m or "mach-o" in m:
+            scores["rev"] += 3.0
+            scores["pwn"] += 2.5
+            signals.append(f"file:{art.magic_type}->rev/pwn")
+        elif any(t in m for t in ("python bytecode", "java .class", "webassembly", "android dex", "lua", "hermes", "godot")):
+            scores["rev"] += 4.0
+            signals.append(f"file:{art.magic_type}->rev")
+        elif sfx in {".php", ".js", ".ts", ".jsx", ".tsx"}:
+            scores["web"] += 3.0
+            signals.append(f"ext:{sfx}->web")
+        elif sfx in {".html", ".htm"}:
+            scores["web"] += 1.5
+            signals.append(f"ext:{sfx}->web")
+        elif sfx == ".c" or sfx == ".cpp":
+            scores["pwn"] += 2.5
+            scores["rev"] += 2.0
+            signals.append(f"ext:{sfx}->pwn/rev")
+        elif sfx == ".py":
+            scores["crypto"] += 2.0
+            scores["web"] += 1.0
+            signals.append(f"ext:{sfx}->crypto")
+        elif sfx in {".eml"}:
+            scores["osint"] += 3.5
+            signals.append("ext:.eml->osint")
+
+        if sfx in {".pcap", ".pcapng", ".cap", ".img", ".dd", ".raw", ".vmdk", ".mem", ".vmem", ".dmp", ".rdef"}:
+            scores["forensics"] += 3.5
+            signals.append(f"ext:{sfx}->forensics")
+        elif not is_text_like and sfx in {".mp4", ".avi", ".mkv", ".mov", ".pdf"}:
+            scores["forensics"] += 3.5
+            signals.append(f"media:{sfx}->forensics")
+        elif not is_text_like and m == "binary/unknown data" and sfx and sfx not in {".bin", ".dat", ".enc", ".stfu"}:
+            scores["rev"] += 2.5
+            signals.append(f"custom_bin:{sfx}->rev")
+        elif is_text_like and art.strings_preview and re.fullmatch(r"[A-Za-z0-9+/=_-]{32,}", art.strings_preview[0]):
+            scores["crypto"] += 3.5
+            signals.append("b64_text->crypto")
+
+        if "archive_error" in art.metadata:
+            scores["forensics"] += 4.0
+            signals.append("archive_error->forensics")
+
+        archive_entries = (
+            list(art.metadata.get("zip_entries", []))
+            + list(art.metadata.get("tar_entries", []))
+            + list(art.metadata.get("zip_raw_entries", []))
+        )
+        if archive_entries:
+            entry_names = [str(e.get("name", "")).lower() for e in archive_entries]
+            if any(
+                n.endswith((".img", ".dd", ".raw", ".vmdk", ".pcap", ".pcapng", ".mem", ".vmem"))
+                or "/hooks/" in n
+                or "/.git/" in n
+                or n.startswith(".git/")
+                for n in entry_names
+            ):
+                scores["forensics"] += 4.5
+                signals.append("archive_entries->forensics")
+            elif any(
+                n.endswith((".php", ".html", ".htm", ".tpl", ".jinja", ".ejs", ".js", ".tsx", ".jsx", "dockerfile", "package.json"))
+                or "templates/" in n
+                for n in entry_names
+            ):
+                scores["web"] += 4.0
+                signals.append("archive_entries->web")
+
+    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+    primary = ranked[0][0] if ranked and ranked[0][1] > 0 else "misc"
+    return ClassificationResult(
+        primary_category=primary,
+        scores={k: round(v, 2) for k, v in ranked if v > 0},
+        signals=signals[:15],
+    )

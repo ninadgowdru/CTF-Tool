@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import struct
 import tarfile
 import zipfile
 from collections import Counter
@@ -84,13 +85,28 @@ def detect_magic(data: bytes, path: Path | None = None) -> str:
             return "WAV audio (RIFF)"
         if data[8:12] == b"WEBP":
             return "WebP image (RIFF)"
+        if data[8:12] == b"AVI ":
+            return "AVI video (RIFF)"
         return "RIFF container"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "MP4/QuickTime media container"
+    if data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "Matroska/WebM video"
+    if len(data) >= 12 and data[8:12] in (b"\x4d\x3c\x2b\x1a", b"\x1a\x2b\x3c\x4d") and data[:4] != b"\x0a\x0d\x0d\x0a":
+        return "PCAPNG capture (tampered header)"
     if data[:4] == b"\xca\xfe\xba\xbe" and len(data) >= 8:
         nfat_or_minor = int.from_bytes(data[4:8], "big")
         return "Mach-O universal binary" if 1 <= nfat_or_minor <= 20 else "Java .class bytecode"
     for sig, label in _MAGIC_SIGNATURES:
         if data.startswith(sig):
             return label
+    if len(data) >= 512 and (
+        data[3:11] in (b"MSWIN4.1", b"NTFS    ", b"EXFAT   ", b"mkdosfs ")
+        or b"FAT32   " in data[48:96]
+        or b"FAT16   " in data[48:96]
+        or (data[510:512] == b"\x55\xaa" and data[0] in (0xEB, 0xE9, 0x88, 0x33))
+    ):
+        return "Disk/filesystem image (FAT/NTFS/MBR)"
     if len(data) > 262 and data[257:262] == b"ustar":
         return "TAR archive"
     if len(data) >= 16 and data[2:4] == b"\x0d\x0a" and (
@@ -100,9 +116,15 @@ def detect_magic(data: bytes, path: Path | None = None) -> str:
     sample = data[:4096]
     printable = sum(1 for b in sample if 32 <= b <= 126 or b in (9, 10, 13))
     if printable / len(sample) > 0.9:
+        sample_text = sample.decode("ascii", errors="ignore")
+        ihex_lines = [ln.strip() for ln in sample_text.splitlines()[:5] if ln.strip()]
+        if ihex_lines and all(re.fullmatch(r":[0-9A-Fa-f]{10,}", ln) for ln in ihex_lines):
+            return "Intel HEX firmware image"
         suffix = path.suffix.lower() if path else ""
         if suffix == ".eml":
             return "Email message (.eml)"
+        if suffix == ".rdef" or "resource(" in sample_text[:200]:
+            return "BeOS resource file (.rdef)"
         if suffix in {".py", ".js", ".c", ".cpp", ".html", ".json", ".txt", ".md"}:
             return f"Text/source ({suffix})"
         return "ASCII/UTF-8 text"
@@ -145,30 +167,74 @@ def scan_embedded_signatures(data: bytes, max_hits: int = 25) -> list[tuple[int,
     return hits[:max_hits]
 
 
-def inspect_archive_metadata(path: Path) -> dict[str, object]:
+def _scan_raw_zip_local_headers(data: bytes, limit: int = 50) -> list[dict[str, object]]:
+    """Fallback scan of PK\\x03\\x04 local file headers for damaged/non-standard ZIP files."""
+    entries: list[dict[str, object]] = []
+    pos = 0
+    while len(entries) < limit:
+        idx = data.find(b"PK\x03\x04", pos)
+        if idx == -1 or idx + 30 > len(data):
+            break
+        ver, flags, method, _mtime, _mdate, _crc, csize, usize, nlen, elen = struct.unpack(
+            "<HHHHHIIIHH", data[idx + 4 : idx + 30]
+        )
+        name_end = idx + 30 + nlen
+        if name_end <= len(data) and nlen <= 512:
+            name = data[idx + 30 : name_end].decode("utf-8", errors="replace")
+            entries.append(
+                {
+                    "name": name,
+                    "offset": idx,
+                    "version": ver,
+                    "method": method,
+                    "encrypted": bool(flags & 0x1),
+                    "compressed": csize,
+                    "size": usize,
+                    "extra_len": elen,
+                }
+            )
+        pos = idx + 4
+    return entries
+
+
+def inspect_archive_metadata(path: Path, data: bytes | None = None) -> dict[str, object]:
     """Safely list entries inside ZIP or TAR files without extracting them."""
     meta: dict[str, object] = {}
-    if zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path, "r") as zf:
-            entries = []
-            for info in zf.infolist()[:50]:
-                entries.append(
-                    {
-                        "name": info.filename,
-                        "size": info.file_size,
-                        "compressed": info.compress_size,
-                        "encrypted": bool(info.flag_bits & 0x1),
-                    }
-                )
-            meta["zip_entries"] = entries
-            if zf.comment:
-                meta["zip_comment"] = zf.comment.decode("utf-8", errors="replace")
-    elif tarfile.is_tarfile(path):
-        with tarfile.open(path, "r:*") as tf:
-            meta["tar_entries"] = [
-                {"name": m.name, "size": m.size, "type": "dir" if m.isdir() else "file"}
-                for m in tf.getmembers()[:50]
-            ]
+    try:
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path, "r") as zf:
+                entries = []
+                for info in zf.infolist()[:50]:
+                    entries.append(
+                        {
+                            "name": info.filename,
+                            "size": info.file_size,
+                            "compressed": info.compress_size,
+                            "encrypted": bool(info.flag_bits & 0x1),
+                        }
+                    )
+                meta["zip_entries"] = entries
+                if zf.comment:
+                    meta["zip_comment"] = zf.comment.decode("utf-8", errors="replace")
+        elif (data is not None and data.startswith(b"PK\x03\x04")) or (
+            path.suffix.lower() in {".zip", ".apk", ".jar"}
+        ):
+            raw = data if data is not None else path.read_bytes()
+            if raw.startswith(b"PK\x03\x04") or path.suffix.lower() == ".zip":
+                meta["archive_error"] = "BadZipFile: invalid or truncated ZIP central directory"
+                if b"PK\x03\x04" in raw:
+                    meta["zip_raw_entries"] = _scan_raw_zip_local_headers(raw)
+        elif tarfile.is_tarfile(path):
+            with tarfile.open(path, "r:*") as tf:
+                meta["tar_entries"] = [
+                    {"name": m.name, "size": m.size, "type": "dir" if m.isdir() else "file"}
+                    for m in tf.getmembers()[:50]
+                ]
+    except (zipfile.BadZipFile, tarfile.TarError, NotImplementedError, OSError, EOFError, ValueError) as exc:
+        meta["archive_error"] = f"{type(exc).__name__}: {exc}"
+        raw = data if data is not None else path.read_bytes()
+        if b"PK\x03\x04" in raw:
+            meta["zip_raw_entries"] = _scan_raw_zip_local_headers(raw)
     return meta
 
 
@@ -181,7 +247,7 @@ def triage_file(path: Path, matcher: FlagMatcher) -> tuple[FileArtifact, list[Fi
     entropy = shannon_entropy(data)
     strings = extract_strings(data, limit=250)
     embedded = scan_embedded_signatures(data)
-    metadata = inspect_archive_metadata(path)
+    metadata = inspect_archive_metadata(path, data)
 
     artifact = FileArtifact(
         path=path,
@@ -247,6 +313,20 @@ def triage_file(path: Path, matcher: FlagMatcher) -> tuple[FileArtifact, list[Fi
                 detail=f"{path.name} has Shannon entropy {entropy:.2f}/8.0 (likely compressed or encrypted)",
                 confidence="info",
                 artifact_path=str(path),
+            )
+        )
+
+    if "archive_error" in metadata:
+        raw_names = [str(e.get("name", "")) for e in metadata.get("zip_raw_entries", [])]  # type: ignore[union-attr]
+        raw_part = f"; raw local headers={raw_names[:8]}" if raw_names else ""
+        findings.append(
+            Finding(
+                plugin="triage",
+                title="Malformed or non-standard archive header",
+                detail=f"{path.name}: {metadata['archive_error']}{raw_part}",
+                confidence="medium",
+                artifact_path=str(path),
+                data={"archive_error": metadata["archive_error"], "raw_entries": raw_names[:20]},
             )
         )
 

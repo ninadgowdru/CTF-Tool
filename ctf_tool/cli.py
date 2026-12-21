@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Sequence
 
 from ctf_tool import __version__
+from ctf_tool.core.benchmark import run_nyu_benchmark
 from ctf_tool.core.flag import DEFAULT_FLAG_PATTERN, FlagMatcher
 from ctf_tool.core.kb import (
     DEFAULT_KB_PATH,
@@ -45,6 +47,17 @@ def _print_report(report: RunReport) -> None:
             print(f"  * {flag}")
     else:
         print("\n[-] No direct flag pattern matched automatically.")
+
+    if report.classification:
+        prim = report.classification.get("primary_category", "unknown")
+        scores = report.classification.get("scores", {})
+        top = ", ".join(
+            f"{k}={v:.1f}"
+            for k, v in sorted(scores.items(), key=lambda item: item[1], reverse=True)
+            if v > 0
+        )
+        print(f"\n=== Challenge Classification ===")
+        print(f"  predicted: {prim.upper()}" + (f" ({top})" if top else ""))
 
     if report.triage:
         print("\n=== File Triage ===")
@@ -207,6 +220,48 @@ def _cmd_kb_sync_github(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_benchmark(args: argparse.Namespace) -> int:
+    categories = (
+        {c.strip().lower() for c in args.categories.split(",") if c.strip()}
+        if args.categories
+        else None
+    )
+    summary = run_nyu_benchmark(
+        Path(args.path),
+        split=args.split,
+        categories=categories,
+        limit=args.limit,
+    )
+    payload = asdict(summary)
+    if args.output:
+        Path(args.output).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    total = summary.total_challenges
+    cls_pct = (summary.classification_correct / total * 100.0) if total else 0.0
+    print(f"=== NYU_CTF_Bench Evaluation ({summary.split}) ===")
+    print(f"Total challenges:       {total}")
+    print(f"Classification correct: {summary.classification_correct}/{total} ({cls_pct:.1f}%)")
+    print(f"Challenges w/ findings: {summary.with_findings}/{total}")
+    print(f"Auto flags recovered:   {summary.flags_recovered}/{total}")
+    print("\nBy category:")
+    for cat, stats in sorted(summary.by_category.items()):
+        ct = stats["total"]
+        cp = (stats["classified"] / ct * 100.0) if ct else 0.0
+        print(
+            f"  {cat:10s} | total={ct:2d} | classified={stats['classified']:2d} ({cp:5.1f}%) "
+            f"| findings={stats['findings']:2d} | flags={stats['flags']:2d}"
+        )
+    misses = [e for e in summary.entries if not e.category_correct]
+    if misses:
+        print(f"\nMisclassified ({len(misses)}):")
+        for e in misses[:20]:
+            print(f"  {e.challenge_id}: true={e.true_category} -> pred={e.predicted_category} (files={e.files_analyzed})")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the root CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -285,6 +340,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_kb_sync.add_argument("--kb-path", default=str(DEFAULT_KB_PATH))
     p_kb_sync.add_argument("--allow-network", action="store_true")
     p_kb_sync.set_defaults(func=_cmd_kb_sync_github)
+
+    p_bench = sub.add_parser("benchmark", help="Evaluate classifier, triage, and plugins on NYU_CTF_Bench")
+    p_bench.add_argument("path", help="Local path to NYU_CTF_Bench repository")
+    p_bench.add_argument("--split", default="development", choices=["development", "test"], help="Dataset split to evaluate")
+    p_bench.add_argument("-c", "--categories", help="Comma-separated category filter")
+    p_bench.add_argument("--limit", type=int, help="Maximum challenges to evaluate")
+    p_bench.add_argument("--json", action="store_true", help="Print full JSON summary to stdout")
+    p_bench.add_argument("-o", "--output", help="Write full JSON summary to file path")
+    p_bench.set_defaults(func=_cmd_benchmark)
 
     return parser
 

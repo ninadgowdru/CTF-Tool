@@ -459,7 +459,7 @@ def parse_document_metadata(path: Path) -> dict[str, Any]:
                                 ext_links.append(target)
                 if ext_links:
                     meta["doc_hyperlinks"] = ext_links[:20]
-        except (zipfile.BadZipFile, ET.ParseError):
+        except (zipfile.BadZipFile, ET.ParseError, NotImplementedError, RuntimeError, OSError, EOFError, ValueError):
             pass
     return meta
 

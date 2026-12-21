@@ -935,49 +935,123 @@ def inspect_dex(data: bytes, matcher: FlagMatcher, source: str) -> list[Finding]
     return findings
 
 
+def inspect_intel_hex(data: bytes, matcher: FlagMatcher, source: str) -> list[Finding]:
+    """Decode Intel HEX firmware records (:BBAAAATT...) into raw binary and scan strings/flags."""
+    text = data.decode("ascii", errors="ignore")
+    findings: list[Finding] = []
+    chunks: dict[int, bytearray] = {}
+    upper = 0
+    record_count = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith(":") or len(line) < 11:
+            continue
+        try:
+            rec = bytes.fromhex(line[1:])
+        except ValueError:
+            continue
+        if len(rec) < 5 or rec[0] + 5 != len(rec):
+            continue
+        byte_count = rec[0]
+        addr = (rec[1] << 8) | rec[2]
+        rtype = rec[3]
+        payload = rec[4 : 4 + byte_count]
+        record_count += 1
+        if rtype == 0x00:
+            chunks.setdefault(upper + addr, bytearray()).extend(payload)
+        elif rtype == 0x01:
+            break
+        elif rtype == 0x02 and len(payload) == 2:
+            upper = ((payload[0] << 8) | payload[1]) << 4
+        elif rtype == 0x04 and len(payload) == 2:
+            upper = ((payload[0] << 8) | payload[1]) << 16
+
+    if not record_count or not chunks:
+        return findings
+
+    decoded_blobs = sorted(chunks.items())
+    max_end = max(off + len(buf) for off, buf in decoded_blobs)
+    image = bytearray(b"\xff" * min(max_end, 1_048_576))
+    for off, buf in decoded_blobs:
+        if off < len(image):
+            end = min(len(image), off + len(buf))
+            image[off:end] = buf[: end - off]
+
+    raw_bytes = bytes(image)
+    ascii_runs = [
+        m.group(0).decode("ascii", errors="ignore")
+        for m in re.finditer(rb"[\x20-\x7e]{5,}", raw_bytes)
+    ]
+    findings.append(
+        Finding(
+            plugin="rev",
+            title="Intel HEX firmware image decoded",
+            detail=f"{source}: {record_count} records decoded ({len(raw_bytes)} bytes ROM); strings={ascii_runs[:8]}",
+            confidence="info",
+            artifact_path=source,
+            data={"records": record_count, "rom_bytes": len(raw_bytes), "strings": ascii_runs[:20]},
+        )
+    )
+    for fl in matcher.find_flags_bytes(raw_bytes):
+        findings.append(
+            Finding(
+                plugin="rev",
+                title="Flag found inside decoded Intel HEX firmware",
+                detail=f"{source}: `{fl}`",
+                confidence="high",
+                flag_candidate=fl,
+                artifact_path=source,
+            )
+        )
+    return findings
+
+
 def _inspect_zip_bytecode(path: Path, matcher: FlagMatcher) -> list[Finding]:
     """Inspect Android APK or Java JAR ZIP archives."""
     if not zipfile.is_zipfile(path):
         return []
     findings: list[Finding] = []
-    with zipfile.ZipFile(path, "r") as zf:
-        names = zf.namelist()
-        if "AndroidManifest.xml" in names or any(n.endswith(".dex") for n in names):
-            native_libs = [n for n in names if n.startswith("lib/") and n.endswith(".so")]
-            assets = [n for n in names if n.startswith("assets/")]
-            findings.append(
-                Finding(
-                    plugin="rev",
-                    title="Android APK package detected",
-                    detail=f"{path.name}: native .so libs={native_libs[:8]}, assets={assets[:8]}",
-                    confidence="info",
-                    artifact_path=str(path),
-                )
-            )
-            for dex_name in [n for n in names if n.endswith(".dex")][:4]:
-                findings.extend(inspect_dex(zf.read(dex_name), matcher, f"{path.name}:{dex_name}"))
-            for asset_name in assets[:15]:
-                ablob = zf.read(asset_name)
-                if ablob.startswith(b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f"):
-                    findings.extend(inspect_hermes(ablob, matcher, f"{path.name}:{asset_name}"))
-                elif len(ablob) <= 131_072:
-                    for fl in matcher.find_flags_bytes(ablob):
-                        findings.append(Finding(plugin="rev", title=f"Flag found in APK asset ({asset_name})", detail=f"`{fl}`", confidence="high", flag_candidate=fl))
-            for so_name in native_libs[:6]:
-                so_blob = zf.read(so_name)
-                so_elf = parse_elf_metadata(so_blob)
-                if so_elf:
-                    findings.append(
-                        Finding(
-                            plugin="rev",
-                            title=f"APK native library ({so_name})",
-                            detail=f"arch={so_elf['arch']}, jni_syms={[s for s in so_elf['symbols'] if 'Java_' in str(s)][:8]}",
-                            confidence="info",
-                        )
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            names = zf.namelist()
+            if "AndroidManifest.xml" in names or any(n.endswith(".dex") for n in names):
+                native_libs = [n for n in names if n.startswith("lib/") and n.endswith(".so")]
+                assets = [n for n in names if n.startswith("assets/")]
+                findings.append(
+                    Finding(
+                        plugin="rev",
+                        title="Android APK package detected",
+                        detail=f"{path.name}: native .so libs={native_libs[:8]}, assets={assets[:8]}",
+                        confidence="info",
+                        artifact_path=str(path),
                     )
-        elif any(n.endswith(".class") for n in names):
-            for cls_name in [n for n in names if n.endswith(".class")][:25]:
-                findings.extend(inspect_java_class(zf.read(cls_name), matcher, f"{path.name}:{cls_name}"))
+                )
+                for dex_name in [n for n in names if n.endswith(".dex")][:4]:
+                    findings.extend(inspect_dex(zf.read(dex_name), matcher, f"{path.name}:{dex_name}"))
+                for asset_name in assets[:15]:
+                    ablob = zf.read(asset_name)
+                    if ablob.startswith(b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f"):
+                        findings.extend(inspect_hermes(ablob, matcher, f"{path.name}:{asset_name}"))
+                    elif len(ablob) <= 131_072:
+                        for fl in matcher.find_flags_bytes(ablob):
+                            findings.append(Finding(plugin="rev", title=f"Flag found in APK asset ({asset_name})", detail=f"`{fl}`", confidence="high", flag_candidate=fl))
+                for so_name in native_libs[:6]:
+                    so_blob = zf.read(so_name)
+                    so_elf = parse_elf_metadata(so_blob)
+                    if so_elf:
+                        findings.append(
+                            Finding(
+                                plugin="rev",
+                                title=f"APK native library ({so_name})",
+                                detail=f"arch={so_elf['arch']}, jni_syms={[s for s in so_elf['symbols'] if 'Java_' in str(s)][:8]}",
+                                confidence="info",
+                            )
+                        )
+            elif any(n.endswith(".class") for n in names):
+                for cls_name in [n for n in names if n.endswith(".class")][:25]:
+                    findings.extend(inspect_java_class(zf.read(cls_name), matcher, f"{path.name}:{cls_name}"))
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError, ValueError):
+        return []
     return findings
 
 
@@ -1149,9 +1223,9 @@ class RevPlugin(BasePlugin):
         return any(
             any(
                 tok in a.magic_type
-                for tok in ("ELF", "PE/", "Mach-O", "Python bytecode", "Java .class", "WebAssembly", "Android DEX", "Lua bytecode", "Hermes bytecode", "Godot", "ZIP")
+                for tok in ("ELF", "PE/", "Mach-O", "Python bytecode", "Java .class", "WebAssembly", "Android DEX", "Lua bytecode", "Hermes bytecode", "Godot", "Intel HEX", "ZIP")
             )
-            or a.path.suffix.lower() in {".c", ".cpp", ".py", ".s", ".asm", ".apk", ".jar", ".pyc", ".wasm", ".dex", ".class", ".luac", ".pck"}
+            or a.path.suffix.lower() in {".c", ".cpp", ".py", ".s", ".asm", ".apk", ".jar", ".pyc", ".wasm", ".dex", ".class", ".luac", ".pck", ".hex"}
             for a in ctx.artifacts
         )
 
@@ -1181,6 +1255,8 @@ class RevPlugin(BasePlugin):
                 findings.extend(inspect_hermes(artifact.path.read_bytes(), matcher, artifact.path.name))
             elif "Godot" in mtype or sfx == ".pck":
                 findings.extend(inspect_godot_pck(artifact.path.read_bytes(), matcher, artifact.path.name))
+            elif "Intel HEX" in mtype or sfx == ".hex":
+                findings.extend(inspect_intel_hex(artifact.path.read_bytes(), matcher, str(artifact.path)))
             elif "ZIP" in mtype or sfx in {".apk", ".jar"}:
                 findings.extend(_inspect_zip_bytecode(artifact.path, matcher))
             elif sfx in {".c", ".cpp", ".py", ".s", ".asm", ".txt"} and artifact.size <= 512 * 1024:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ctf_tool.core.classifier import classify_challenge
 from ctf_tool.core.flag import FlagMatcher
 from ctf_tool.core.kb import match_playbook
 from ctf_tool.core.models import ChallengeContext, Finding, PluginResult, RunReport
@@ -92,12 +93,20 @@ def execute_pipeline(
         for card in matched_cards
     ]
 
+    cls_res = classify_challenge(ctx.text, ctx.artifacts, ctx.url)
+    classification = {
+        "primary_category": cls_res.primary_category,
+        "scores": cls_res.scores,
+        "signals": cls_res.signals,
+    }
+
     return RunReport(
         triage=ctx.artifacts,
         triage_findings=triage_findings,
         results=results,
         flags_found=flags_found,
         playbook_hints=playbook_hints,
+        classification=classification,
     )
 
 
