@@ -20,7 +20,12 @@ from ctf_tool.plugins.base import BasePlugin
 from ctf_tool.plugins.crypto_math import (
     solve_aes_gcm_text,
     solve_ecc_text,
+    solve_lfsr_known_plaintext,
     solve_mt19937_text,
+    solve_python_cipher_z3,
+    solve_substitution_cipher,
+    solve_symmetric_cipher_params,
+    sympy_factor_int,
 )
 
 _MORSE_MAP: dict[str, str] = {
@@ -703,6 +708,10 @@ def _factor_multi_small(n: int, trial_limit: int = 100_000) -> list[int] | None:
             continue
         if _is_probable_prime(cur):
             factors.append(cur)
+            continue
+        sym_facs = sympy_factor_int(cur)
+        if sym_facs:
+            factors.extend(sym_facs)
             continue
         d = _pollard_rho(cur)
         if d is None:
@@ -1502,6 +1511,7 @@ class CryptoPlugin(BasePlugin):
         notes: list[str] = []
 
         text_blobs: list[tuple[str, str]] = []
+        binary_blobs: list[tuple[str, bytes]] = []
         if ctx.text:
             text_blobs.append(("inline text", ctx.text))
 
@@ -1515,11 +1525,14 @@ class CryptoPlugin(BasePlugin):
             ) >= 0.85:
                 text_blobs.append((artifact.path.name, raw.decode("utf-8", errors="ignore")))
             else:
+                binary_blobs.append((artifact.path.name, raw))
                 xor_hits = solve_single_byte_xor(raw, matcher)
                 if not any(f.flag_candidate for f in xor_hits):
                     xor_hits.extend(solve_repeating_key_xor(raw, matcher))
                 if not any(f.flag_candidate for f in xor_hits):
                     xor_hits.extend(crib_xor_prefix(raw, ctx.flag_prefix, matcher))
+                if not any(f.flag_candidate for f in xor_hits):
+                    xor_hits.extend(solve_lfsr_known_plaintext(raw, matcher, source=artifact.path.name))
                 for f in xor_hits:
                     f.artifact_path = str(artifact.path)
                 findings.extend(xor_hits)
@@ -1600,10 +1613,13 @@ class CryptoPlugin(BasePlugin):
                                 )
                     break
 
-            # 3. Vigenere, RSA/Rabin, LCG, ECDSA, MT19937, AES-GCM, ECC, ECB, Hash, AES & Source audits
+            # 3. Vigenere, Substitution, LFSR/Symmetric/Z3, RSA/Rabin, LCG, ECDSA, MT19937, AES-GCM, ECC, ECB, Hash & Source audits
             if not source.endswith((".py", ".sage")) and "-----BEGIN " not in blob:
                 findings.extend(solve_vigenere(blob, matcher))
+                findings.extend(solve_substitution_cipher(blob, matcher, source=source))
             findings.extend(solve_rsa_text(blob, matcher, allow_network=ctx.allow_network))
+            findings.extend(solve_symmetric_cipher_params(blob, matcher, extra_blobs=binary_blobs, source=source))
+            findings.extend(solve_python_cipher_z3(blob, blob, matcher, source=source))
             findings.extend(solve_lcg_text(blob))
             findings.extend(solve_ecdsa_nonce_reuse(blob))
             findings.extend(solve_mt19937_text(blob))
@@ -1614,6 +1630,27 @@ class CryptoPlugin(BasePlugin):
             findings.extend(audit_aes_mistakes(blob, source))
             findings.extend(audit_crypto_source(blob, source))
 
+        # 3b. Cross-binary many-time-pad / reused keystream XOR check
+        for idx_a in range(len(binary_blobs)):
+            for idx_b in range(idx_a + 1, min(len(binary_blobs), 6)):
+                name_a, ba = binary_blobs[idx_a]
+                name_b, bb = binary_blobs[idx_b]
+                n_cmp = min(len(ba), len(bb), 65_536)
+                if n_cmp < 12:
+                    continue
+                xored = bytes(ba[i] ^ bb[i] for i in range(n_cmp))
+                x_txt = xored.decode("latin-1")
+                for flg in matcher.find_flags(x_txt):
+                    findings.append(
+                        Finding(
+                            plugin=self.name,
+                            title=f"Cross-binary XOR flag ({name_a} ^ {name_b})",
+                            detail=flg,
+                            confidence="high",
+                            flag_candidate=flg,
+                        )
+                    )
+
         # 4. Cross-file correlated parameter solving (e.g., e in chal.py + n,c in output.txt)
         if len(text_blobs) >= 2:
             combined_blob = "\n".join(b for _, b in text_blobs)
@@ -1621,6 +1658,8 @@ class CryptoPlugin(BasePlugin):
                 seen_details = {(f.title, f.detail) for f in findings}
                 for fn in (
                     lambda t: solve_rsa_text(t, matcher, allow_network=ctx.allow_network),
+                    lambda t: solve_symmetric_cipher_params(t, matcher, extra_blobs=binary_blobs, source="combined"),
+                    lambda t: solve_python_cipher_z3(t, t, matcher, source="combined"),
                     solve_lcg_text,
                     solve_ecdsa_nonce_reuse,
                     solve_aes_gcm_text,

@@ -96,3 +96,60 @@ def test_cross_file_rsa_correlation_in_pipeline(tmp_path: Path) -> None:
     reg.load_builtin_plugins()
     rep = execute_pipeline(ChallengeContext(files=[chal_py, out_txt], flag_prefix="CTF"), reg)
     assert "CTF{cross_file_rsa_ok}" in rep.flags_found
+
+
+def test_real_engines_sympy_aes_lfsr_coppersmith_and_z3() -> None:
+    import base64
+    from ctf_tool.core.flag import FlagMatcher
+    from ctf_tool.plugins.crypto_math import (
+        coppersmith_univariate_small_roots,
+        solve_lfsr_known_plaintext,
+        solve_python_cipher_z3,
+        solve_symmetric_cipher_params,
+        sympy_factor_int,
+    )
+
+    caps = backend_capabilities()
+    # 1. SymPy RSA medium factoring
+    if caps["sympy"]:
+        p1, p2 = 1099511627791, 1099511627803
+        assert sympy_factor_int(p1 * p2) == [p1, p2]
+
+    # 2. Coppersmith univariate small root (m0 + x)^3 = c mod N
+    n_cop = 1000000007 * 1000000009
+    m0 = 900000000000
+    x_secret = 42
+    c_cop = pow(m0 + x_secret, 3, n_cop)
+    # Expand (m0 + x)^3 - c = (m0^3 - c) + 3*m0^2*x + 3*m0*x^2 + x^3
+    roots = coppersmith_univariate_small_roots([(m0 ** 3 - c_cop) % n_cop, (3 * m0 * m0) % n_cop, (3 * m0) % n_cop, 1], n_cop, bound_x=100)
+    assert x_secret in roots
+
+    # 3. PyCryptodome AES-CBC decryption from source parameters
+    if caps["pycryptodome"]:
+        from Crypto.Cipher import AES
+        from Crypto.Util.Padding import pad
+
+        key = b"0123456789abcdef"
+        iv = b"fedcba9876543210"
+        ct = AES.new(key, AES.MODE_CBC, iv=iv).encrypt(pad(b"CTF{aes_cbc_pycryptodome_ok}", 16))
+        src = f"key = bytes.fromhex({key.hex()!r})\niv = bytes.fromhex({iv.hex()!r})\nct = {base64.b64encode(ct).decode()!r}\n"
+        aes_hits = solve_symmetric_cipher_params(src, FlagMatcher(prefix="CTF"))
+        assert any(f.flag_candidate == "CTF{aes_cbc_pycryptodome_ok}" for f in aes_hits)
+
+    # 4. GF(2) LFSR Berlekamp-Massey recovery from known prefix
+    pt = b"CTF{lfsr_berlekamp_massey_ok}"
+    # 8-bit Galois/Fibonacci taps: bit_i = bit_{i-8} ^ bit_{i-6} ^ bit_{i-5} ^ bit_{i-4}
+    bits = [1, 0, 1, 1, 0, 1, 0, 1]
+    for i in range(8, len(pt) * 8):
+        bits.append(bits[i - 8] ^ bits[i - 6] ^ bits[i - 5] ^ bits[i - 4])
+    ks = bytes(sum((bits[i * 8 + b] << b) for b in range(8)) for i in range(len(pt)))
+    ct_lfsr = bytes(a ^ b for a, b in zip(pt, ks))
+    lfsr_hits = solve_lfsr_known_plaintext(ct_lfsr, FlagMatcher(prefix="CTF"), "stream.bin")
+    assert any(f.flag_candidate == "CTF{lfsr_berlekamp_massey_ok}" for f in lfsr_hits)
+
+    # 5. Z3 BitVec symbolic Python cipher inversion
+    if caps["z3"]:
+        src_z3 = "enc = [(ord(c) ^ 0x2A) + i for i, c in enumerate(flag)]"
+        target_arr = [(ord(c) ^ 0x2A) + i for i, c in enumerate("CTF{z3_cipher_ok}")]
+        z3_hits = solve_python_cipher_z3(src_z3, f"out = {target_arr}", FlagMatcher(prefix="CTF"))
+        assert any(f.flag_candidate == "CTF{z3_cipher_ok}" for f in z3_hits)

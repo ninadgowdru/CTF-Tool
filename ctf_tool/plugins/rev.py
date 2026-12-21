@@ -16,8 +16,10 @@ from ctf_tool.core.flag import FlagMatcher
 from ctf_tool.core.models import ChallengeContext, Finding, PluginResult
 from ctf_tool.plugins.base import BasePlugin
 from ctf_tool.plugins.rev_solvers import (
+    disassemble_and_recover_native,
     extract_packed_int_constants,
     run_ghidra_headless_optional,
+    solve_binary_with_angr_auto,
     solve_byte_constraints,
 )
 
@@ -1307,7 +1309,11 @@ class RevPlugin(BasePlugin):
             mtype = artifact.magic_type
             sfx = artifact.path.suffix.lower()
             if any(t in mtype for t in ("ELF", "PE/", "Mach-O")):
-                findings.extend(_inspect_native_binary(artifact.path, artifact.strings_preview, matcher, prefix=ctx.flag_prefix))
+                native_findings = _inspect_native_binary(artifact.path, artifact.strings_preview, matcher, prefix=ctx.flag_prefix)
+                findings.extend(native_findings)
+                findings.extend(disassemble_and_recover_native(artifact.path, matcher, prefix=ctx.flag_prefix))
+                if "ELF" in mtype and not any(f.flag_candidate for f in native_findings):
+                    findings.extend(solve_binary_with_angr_auto(artifact.path, matcher, prefix=ctx.flag_prefix))
                 findings.extend(run_ghidra_headless_optional(artifact.path))
             elif "Python bytecode" in mtype or sfx == ".pyc":
                 findings.extend(inspect_pyc(artifact.path.read_bytes(), matcher, artifact.path.name, prefix=ctx.flag_prefix))
@@ -1327,7 +1333,7 @@ class RevPlugin(BasePlugin):
                 findings.extend(inspect_intel_hex(artifact.path.read_bytes(), matcher, str(artifact.path)))
             elif "ZIP" in mtype or sfx in {".apk", ".jar"}:
                 findings.extend(_inspect_zip_bytecode(artifact.path, matcher))
-            elif sfx in {".c", ".cpp", ".py", ".s", ".asm", ".java", ".txt"} and artifact.size <= 512 * 1024:
+            elif sfx in {".c", ".cpp", ".cc", ".d", ".py", ".s", ".asm", ".java", ".js", ".txt"} and artifact.size <= 512 * 1024:
                 txt = artifact.path.read_text(encoding="utf-8", errors="ignore")
                 findings.extend(extract_byte_arrays(txt, matcher, artifact.path.name))
                 findings.extend(extract_packed_int_constants(txt, matcher, str(artifact.path), prefix=ctx.flag_prefix))

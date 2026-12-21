@@ -171,8 +171,14 @@ def test_malformed_zip_peeling_code_noise_and_post_peel_classification(tmp_path:
 
     v_try = verify_flag_candidate('try{r.doScroll("left")}', None, Finding("regex", "t", "d", flag_candidate='try{r.doScroll("left")}'))
     assert not v_try["verified"]
+    v_css = verify_flag_candidate("section{display:block}", None, Finding("regex", "t", "d", flag_candidate="section{display:block}"))
+    assert not v_css["verified"]
+    v_js_obj = verify_flag_candidate("in{submit:!0,change:!0}", None, Finding("regex", "t", "d", flag_candidate="in{submit:!0,change:!0}"))
+    assert not v_js_obj["verified"]
     v_rot = verify_flag_candidate("6lQwxvw{xvw%0}", None, Finding("misc", "rot47 transform", "d", flag_candidate="6lQwxvw{xvw%0}"))
     assert not v_rot["verified"]
+    v_xor_noise = verify_flag_candidate("xq4r{f4fqup}", None, Finding("rev", "Single-byte XOR flag (key=0x14)", "d", flag_candidate="xq4r{f4fqup}"))
+    assert not v_xor_noise["verified"]
     assert decode_misc_puzzles("Pure poem with CSAW{REAL_FLAG}", FlagMatcher(), "poem.txt") == []
 
     # 3. Tar containing an ELF peels into iteration 2 and updates final classification to rev/pwn
@@ -184,3 +190,16 @@ def test_malformed_zip_peeling_code_noise_and_post_peel_classification(tmp_path:
     t_art, _ = triage_file(tar_path, FlagMatcher())
     tar_rep = execute_pipeline(ChallengeContext(text="Analyze dist", artifacts=[t_art]), reg)
     assert tar_rep.classification["primary_category"] in {"rev", "pwn"}
+
+    # 4. Bare git archive (objects/??/<hash> without .git directory) is recovered on Iteration 2
+    import hashlib, zlib
+    blob_data = b"blob 25\x00flag{bare_git_repo_peel}\n"
+    oid = hashlib.sha1(blob_data).hexdigest()
+    bare_obj = tmp_path / f"{oid[2:]}"
+    bare_obj.write_bytes(zlib.compress(blob_data))
+    git_tar = tmp_path / "repo.tar.xz"
+    with tarfile.open(git_tar, "w:xz") as tf:
+        tf.add(bare_obj, arcname=f"repo/objects/{oid[:2]}/{oid[2:]}")
+    g_art, _ = triage_file(git_tar, FlagMatcher())
+    git_rep = execute_pipeline(ChallengeContext(text="Recover git object", artifacts=[g_art]), reg)
+    assert "flag{bare_git_repo_peel}" in git_rep.flags_found

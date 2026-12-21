@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import importlib.util
 import io
 import re
 import sqlite3
@@ -16,6 +18,7 @@ from ctf_tool.plugins.base import BasePlugin
 from ctf_tool.plugins.forensics_recovery import (
     analyze_wav_dtmf_spectrum,
     extract_fat_filesystem,
+    inspect_disk_stream_and_ext,
     inspect_git_objects_raw,
     inspect_pdf_streams,
     run_volatility3_optional,
@@ -261,6 +264,8 @@ def _analyze_packet_stream(
     flags_seen: list[str] = []
     dns_queries: list[str] = []
     icmp_chunks: list[bytes] = []
+    udp_other_chunks: list[bytes] = []
+    tcp_flows: dict[tuple[bytes, int, bytes, int], list[tuple[int, bytes]]] = {}
     hid_chars: list[str] = []
 
     for pkt in packets:
@@ -274,20 +279,46 @@ def _analyze_packet_stream(
                 if s not in ascii_snippets and len(ascii_snippets) < 15:
                     ascii_snippets.append(s[:140])
 
-        # Ethernet (1) -> IPv4 (0x0800) -> ICMP(1) / UDP(17)
-        if linktype == 1 and len(pkt) >= 34 and pkt[12:14] == b"\x08\x00":
-            ihl = (pkt[14] & 0x0F) * 4
-            proto = pkt[23]
-            ip_off = 14 + ihl
-            if proto == 1 and ip_off + 8 < len(pkt):  # ICMP Echo
+        # Ethernet (1) -> IPv4 (0x0800) or IPv6 (0x86dd)
+        if linktype == 1 and len(pkt) >= 34:
+            ip_off: int | None = None
+            proto: int | None = None
+            src_ip = b""
+            dst_ip = b""
+            if pkt[12:14] == b"\x08\x00":
+                ihl = (pkt[14] & 0x0F) * 4
+                proto = pkt[23]
+                src_ip = pkt[26:30]
+                dst_ip = pkt[30:34]
+                ip_off = 14 + ihl
+            elif pkt[12:14] == b"\x86\xdd" and len(pkt) >= 54:
+                proto = pkt[20]
+                src_ip = pkt[22:38]
+                dst_ip = pkt[38:54]
+                ip_off = 54
+
+            if ip_off is not None and proto == 1 and ip_off + 8 < len(pkt):  # ICMP Echo
                 if pkt[ip_off] in (0, 8):
                     icmp_chunks.append(pkt[ip_off + 8 :])
-            elif proto == 17 and ip_off + 8 < len(pkt):  # UDP
+            elif ip_off is not None and proto == 17 and ip_off + 8 < len(pkt):  # UDP
                 sport, dport = struct.unpack(">HH", pkt[ip_off : ip_off + 4])
+                udp_payload = pkt[ip_off + 8 :]
                 if dport == 53 or sport == 53:
-                    qname = _parse_dns_qname(pkt[ip_off + 8 :])
+                    qname = _parse_dns_qname(udp_payload)
                     if qname and qname not in dns_queries and len(dns_queries) < 60:
                         dns_queries.append(qname)
+                elif udp_payload and len(udp_other_chunks) < 2000:
+                    udp_other_chunks.append(udp_payload)
+            elif ip_off is not None and proto == 6 and ip_off + 20 <= len(pkt):  # TCP
+                sport, dport, seq_num = struct.unpack(">HHI", pkt[ip_off : ip_off + 8])
+                data_off = ((pkt[ip_off + 12] >> 4) & 0x0F) * 4
+                if data_off >= 20 and ip_off + data_off < len(pkt):
+                    tcp_payload = pkt[ip_off + data_off :]
+                    if tcp_payload:
+                        flow_key = (src_ip, sport, dst_ip, dport)
+                        segs = tcp_flows.setdefault(flow_key, [])
+                        if len(segs) < 5000:
+                            segs.append((seq_num, tcp_payload))
 
         # USB HID 8-byte keyboard report (USBPcap / Linux USB linktypes or 27/64-byte URB + 8-byte HID)
         if linktype in (189, 220, 249) and len(pkt) >= 8:
@@ -388,6 +419,105 @@ def _analyze_packet_stream(
                 detail=" | ".join(ascii_snippets[:6]),
                 confidence="low",
                 artifact_path=str(path),
+            )
+        )
+
+    # Stateful sequence-ordered TCP stream reassembly & inner HTTP/gzip/Base64/ZIP inspection
+    reassembled_count = 0
+    for flow_key, segs in list(tcp_flows.items())[:80]:
+        segs.sort(key=lambda item: item[0])
+        buf = bytearray()
+        next_seq: int | None = None
+        for seq_num, seg_data in segs:
+            if next_seq is None:
+                buf.extend(seg_data)
+                next_seq = seq_num + len(seg_data)
+            elif seq_num >= next_seq:
+                buf.extend(seg_data)
+                next_seq = seq_num + len(seg_data)
+            elif seq_num + len(seg_data) > next_seq:
+                overlap = next_seq - seq_num
+                buf.extend(seg_data[overlap:])
+                next_seq = seq_num + len(seg_data)
+            if len(buf) >= 4_194_304:
+                break
+        if not buf:
+            continue
+        reassembled_count += 1
+        stream_bytes = bytes(buf)
+        stream_sources: list[tuple[str, bytes]] = [(f"TCP {flow_key[1]}->{flow_key[3]}", stream_bytes)]
+
+        # Decompress embedded gzip streams inside HTTP/TCP payloads
+        gz_pos = stream_bytes.find(b"\x1f\x8b\x08")
+        if 0 <= gz_pos <= len(stream_bytes) - 10:
+            try:
+                dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                gunzipped = dec.decompress(stream_bytes[gz_pos : gz_pos + 2_097_152], 4_194_304)
+                if gunzipped:
+                    stream_sources.append((f"HTTP/TCP gzip ({flow_key[1]}->{flow_key[3]})", gunzipped))
+            except zlib.error:
+                pass
+
+        # Decode base64 runs inside reassembled stream
+        for b64_m in re.finditer(rb"[A-Za-z0-9+/]{24,}={0,2}", stream_bytes[:131_072]):
+            try:
+                b64_raw = base64.b64decode(b64_m.group(0))
+                if b64_raw:
+                    stream_sources.append((f"TCP Base64 ({flow_key[1]}->{flow_key[3]})", b64_raw))
+            except Exception:
+                pass
+
+        # Check embedded ZIP archive transmitted over TCP/HTTP
+        zip_pos = stream_bytes.find(b"PK\x03\x04")
+        if zip_pos >= 0:
+            try:
+                with zipfile.ZipFile(io.BytesIO(stream_bytes[zip_pos : zip_pos + 2_097_152])) as zf:
+                    for zin in zf.infolist()[:12]:
+                        if not zin.is_dir() and 0 < zin.file_size <= 262_144 and not (zin.flag_bits & 0x1):
+                            stream_sources.append((f"TCP ZIP ({zin.filename})", zf.read(zin.filename)))
+            except (zipfile.BadZipFile, OSError, RuntimeError, ValueError):
+                pass
+
+        for src_lbl, payload in stream_sources:
+            for fl in matcher.find_flags_bytes(payload):
+                if fl not in flags_seen:
+                    flags_seen.append(fl)
+                    findings.append(
+                        Finding(
+                            plugin="forensics",
+                            title=f"Flag reconstructed in {src_lbl}",
+                            detail=f"{path.name}: `{fl}`",
+                            confidence="high",
+                            flag_candidate=fl,
+                            artifact_path=str(path),
+                        )
+                    )
+
+    if udp_other_chunks:
+        joined_udp = b"".join(udp_other_chunks[:2000])
+        for fl in matcher.find_flags_bytes(joined_udp):
+            if fl not in flags_seen:
+                flags_seen.append(fl)
+                findings.append(
+                    Finding(
+                        plugin="forensics",
+                        title=f"Flag reconstructed across {label} UDP payloads",
+                        detail=f"{path.name}: `{fl}`",
+                        confidence="high",
+                        flag_candidate=fl,
+                        artifact_path=str(path),
+                    )
+                )
+
+    if reassembled_count:
+        findings.append(
+            Finding(
+                plugin="forensics",
+                title=f"{label} TCP streams reassembled",
+                detail=f"{path.name}: reassembled {reassembled_count} TCP stream(s)",
+                confidence="info",
+                artifact_path=str(path),
+                data={"tcp_streams": reassembled_count},
             )
         )
     return findings
@@ -788,6 +918,138 @@ def inspect_corrupted_zip(path: Path, artifact: FileArtifact, matcher: FlagMatch
     return findings
 
 
+def inspect_image_bitplanes_pil(path: Path, matcher: FlagMatcher) -> list[Finding]:
+    """Use Pillow to scan individual RGB/RGBA LSB bit-planes (LSB/MSB) for hidden flags/archives."""
+    if importlib.util.find_spec("PIL") is None:
+        return []
+    try:
+        from PIL import Image
+    except Exception:
+        return []
+
+    findings: list[Finding] = []
+    seen_flags: set[str] = set()
+    try:
+        with Image.open(path) as img:
+            rgb_img = img.convert("RGBA") if "A" in img.getbands() else img.convert("RGB")
+            w, h = rgb_img.size
+            if w * h > 4_000_000:
+                return []
+            raw_pixels = rgb_img.tobytes()
+            n_ch = len(rgb_img.getbands())
+    except Exception:
+        return []
+
+    max_sample = min(len(raw_pixels), 256 * 1024)
+    sample = raw_pixels[:max_sample]
+
+    channels_to_scan: list[tuple[str, bytes]] = [("RGB_interleaved", sample)]
+    for ch_idx in range(n_ch):
+        ch_bytes = sample[ch_idx::n_ch]
+        channels_to_scan.append((f"ch{ch_idx}", ch_bytes))
+
+    for ch_name, ch_bytes in channels_to_scan:
+        if len(ch_bytes) < 64:
+            continue
+        for bit_pos in (0, 1):
+            bits = [(b >> bit_pos) & 1 for b in ch_bytes[:16384]]
+            for msb_first in (True, False):
+                packed = bytearray(len(bits) // 8)
+                for i in range(0, len(bits) - 7, 8):
+                    val = 0
+                    for j in range(8):
+                        if msb_first:
+                            val = (val << 1) | bits[i + j]
+                        else:
+                            val |= bits[i + j] << j
+                    packed[i // 8] = val
+                blob = bytes(packed)
+                for fl in matcher.find_flags_bytes(blob):
+                    if fl not in seen_flags:
+                        seen_flags.add(fl)
+                        findings.append(
+                            Finding(
+                                plugin="forensics",
+                                title=f"Pillow bit-plane stego flag ({ch_name} bit{bit_pos})",
+                                detail=f"{path.name}: `{fl}`",
+                                confidence="high",
+                                flag_candidate=fl,
+                                artifact_path=str(path),
+                            )
+                        )
+                        return findings
+    return findings
+
+
+def inspect_mp4_atoms(path: Path, matcher: FlagMatcher) -> list[Finding]:
+    """Inspect ISO-BMFF (.mp4/.m4v/.mov) boxes (`udta`/`meta`/`free`/`uuid`) and trailing data."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if size < 16 or size > 32 * 1024 * 1024:
+        return []
+    raw = path.read_bytes()
+    findings: list[Finding] = []
+    seen_flags: set[str] = set()
+    atoms: list[str] = []
+    pos = 0
+    while pos + 8 <= len(raw) and len(atoms) < 100:
+        box_sz = struct.unpack(">I", raw[pos : pos + 4])[0]
+        box_type = raw[pos + 4 : pos + 8].decode("latin-1", errors="replace")
+        if not re.fullmatch(r"[ -~]{4}", box_type):
+            break
+        if box_sz == 1 and pos + 16 <= len(raw):
+            box_sz = struct.unpack(">Q", raw[pos + 8 : pos + 16])[0]
+        elif box_sz == 0:
+            box_sz = len(raw) - pos
+        if box_sz < 8 or pos + box_sz > len(raw):
+            break
+        atoms.append(box_type)
+        if box_type in ("udta", "meta", "free", "skip", "uuid", "cmt ", "moov") and box_sz <= 2_097_152:
+            for fl in matcher.find_flags_bytes(raw[pos : pos + box_sz]):
+                if fl not in seen_flags:
+                    seen_flags.add(fl)
+                    findings.append(
+                        Finding(
+                            plugin="forensics",
+                            title=f"Flag found inside MP4 `{box_type}` atom",
+                            detail=f"{path.name}: `{fl}`",
+                            confidence="high",
+                            flag_candidate=fl,
+                            artifact_path=str(path),
+                        )
+                    )
+        pos += box_sz
+
+    if 0 < pos < len(raw):
+        trailing = raw[pos:]
+        for fl in matcher.find_flags_bytes(trailing):
+            if fl not in seen_flags:
+                seen_flags.add(fl)
+                findings.append(
+                    Finding(
+                        plugin="forensics",
+                        title="Flag found in MP4 trailing EOF bytes",
+                        detail=f"{path.name}: `{fl}`",
+                        confidence="high",
+                        flag_candidate=fl,
+                        artifact_path=str(path),
+                    )
+                )
+    if atoms:
+        findings.append(
+            Finding(
+                plugin="forensics",
+                title="MP4/ISO-BMFF box structure parsed",
+                detail=f"{path.name}: atoms={atoms[:16]}",
+                confidence="info",
+                artifact_path=str(path),
+            )
+        )
+    return findings
+
+
 def inspect_disk_or_sqlite(path: Path, matcher: FlagMatcher) -> list[Finding]:
     """Inspect SQLite databases and disk/filesystem images (MBR, GPT, ext2/3/4, NTFS, FAT32, ISO9660)."""
     findings: list[Finding] = []
@@ -853,6 +1115,7 @@ def inspect_disk_or_sqlite(path: Path, matcher: FlagMatcher) -> list[Finding]:
             )
         )
     findings.extend(extract_fat_filesystem(path, matcher))
+    findings.extend(inspect_disk_stream_and_ext(path, matcher))
     return findings
 
 
@@ -917,12 +1180,17 @@ class ForensicsPlugin(BasePlugin):
                 findings.extend(inspect_pcap(artifact.path, matcher))
             elif "PNG" in artifact.magic_type:
                 findings.extend(inspect_png(artifact.path, matcher))
+                findings.extend(inspect_image_bitplanes_pil(artifact.path, matcher))
             elif artifact.path.read_bytes()[:2] == b"BM" and sfx == ".bmp":
                 findings.extend(inspect_bmp_lsb(artifact.path, matcher))
+                findings.extend(inspect_image_bitplanes_pil(artifact.path, matcher))
             elif "WAV" in artifact.magic_type:
                 findings.extend(inspect_wav(artifact.path, matcher))
             elif "GIF" in artifact.magic_type:
                 findings.extend(inspect_gif(artifact.path, matcher))
+                findings.extend(inspect_image_bitplanes_pil(artifact.path, matcher))
+            elif sfx in {".mp4", ".m4v", ".mov"}:
+                findings.extend(inspect_mp4_atoms(artifact.path, matcher))
             elif "JPEG" in artifact.magic_type or "PDF" in artifact.magic_type:
                 findings.extend(inspect_eof_trailing(artifact.path, artifact, matcher))
                 if "PDF" in artifact.magic_type:

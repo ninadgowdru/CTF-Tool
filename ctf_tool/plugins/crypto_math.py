@@ -419,9 +419,509 @@ def solve_knapsack_lll(weights: list[int], target_sum: int) -> list[int] | None:
 def backend_capabilities() -> dict[str, bool]:
     """Report availability of optional external CAS/SMT math backends."""
     return {
+        "z3": importlib.util.find_spec("z3") is not None,
         "sympy": importlib.util.find_spec("sympy") is not None,
+        "pycryptodome": importlib.util.find_spec("Crypto") is not None,
         "sage": shutil.which("sage") is not None,
     }
+
+
+def sympy_factor_int(n: int, limit: int = 1_000_000) -> list[int] | None:
+    """Factor medium-size integers (up to ~140 bits) using SymPy's factorint engine."""
+    if n <= 1 or n.bit_length() > 160 or importlib.util.find_spec("sympy") is None:
+        return None
+    try:
+        import sympy as sp
+
+        fac_dict = sp.factorint(n, limit=limit)
+    except Exception:
+        return None
+    factors: list[int] = []
+    prod = 1
+    for p, exp in fac_dict.items():
+        p_int = int(p)
+        factors.extend([p_int] * int(exp))
+        prod *= p_int ** int(exp)
+    if prod != n or len(factors) < 2:
+        return None
+    return sorted(factors)
+
+
+def _binomial(n: int, k: int) -> int:
+    return math.comb(n, k)
+
+
+def coppersmith_univariate_small_roots(
+    poly_coeffs_low_to_high: list[int],
+    modulus: int,
+    bound_x: int,
+    lattice_m: int = 3,
+    lattice_t: int = 2,
+) -> list[int]:
+    """Howgrave-Graham univariate Coppersmith attack via LLL for small roots f(x) ≡ 0 (mod N)."""
+    d = len(poly_coeffs_low_to_high) - 1
+    if d < 1 or modulus <= 1 or bound_x < 1:
+        return []
+    # Build shift polynomials g_{u,v}(x) = N^(m-v) * x^u * f(x)^v over Z
+    # Simple reliable formulation for small d (2..5)
+    c_mod = [c % modulus for c in poly_coeffs_low_to_high]
+    lead = c_mod[-1]
+    if math.gcd(lead, modulus) != 1:
+        return []
+    inv_lead = pow(lead, -1, modulus)
+    f_monic = [(c * inv_lead) % modulus for c in c_mod]
+
+    def poly_mul(a: list[int], b: list[int]) -> list[int]:
+        res = [0] * (len(a) + len(b) - 1)
+        for i, ca in enumerate(a):
+            for j, cb in enumerate(b):
+                res[i + j] += ca * cb
+        return res
+
+    def poly_pow(p: list[int], k: int) -> list[int]:
+        res = [1]
+        for _ in range(k):
+            res = poly_mul(res, p)
+        return res
+
+    polys: list[list[int]] = []
+    for k in range(lattice_m):
+        fk = poly_pow(f_monic, k)
+        nk = modulus ** (lattice_m - k)
+        for i in range(d):
+            shift = [0] * i + [c * nk for c in fk]
+            polys.append(shift)
+    fm = poly_pow(f_monic, lattice_m)
+    for i in range(lattice_t):
+        polys.append([0] * i + list(fm))
+
+    dim = max(len(p) for p in polys)
+    basis: list[list[int]] = []
+    for p in polys:
+        row = [0] * dim
+        for j, coeff in enumerate(p):
+            row[j] = coeff * (bound_x ** j)
+        basis.append(row)
+
+    reduced = lll_reduce(basis)
+    roots: list[int] = []
+    for row in reduced[:3]:
+        # Unscale by bound_x^j
+        unscaled: list[int] = []
+        valid = True
+        for j, val in enumerate(row):
+            scale = bound_x ** j
+            if val % scale != 0:
+                valid = False
+                break
+            unscaled.append(val // scale)
+        while unscaled and unscaled[-1] == 0:
+            unscaled.pop()
+        if not valid or len(unscaled) < 2:
+            continue
+        for r in sympy_solve_integer_roots(unscaled):
+            val_at_r = sum(c * (r ** idx) for idx, c in enumerate(poly_coeffs_low_to_high)) % modulus
+            if val_at_r == 0 and r not in roots:
+                roots.append(r)
+    return sorted(roots)
+
+
+def _berlekamp_massey_gf2(bits: list[int]) -> list[int]:
+    """Minimal LFSR connection polynomial over GF(2) using Berlekamp-Massey."""
+    n = len(bits)
+    c = [0] * n
+    b = [0] * n
+    c[0] = 1
+    b[0] = 1
+    L = 0
+    m = -1
+    for i in range(n):
+        discrepancy = bits[i]
+        for j in range(1, L + 1):
+            discrepancy ^= c[j] & bits[i - j]
+        if discrepancy:
+            t = list(c)
+            shift = i - m
+            for j in range(n - shift):
+                c[j + shift] ^= b[j]
+            if 2 * L <= i:
+                L = i + 1 - L
+                b = t
+                m = i
+    return c[: L + 1]
+
+
+def solve_lfsr_known_plaintext(
+    data: bytes,
+    matcher: FlagMatcher,
+    source: str = "binary",
+) -> list[Finding]:
+    """Recover GF(2) LFSR keystream via Berlekamp-Massey when data starts with a known magic/flag header."""
+    if len(data) < 20 or len(data) > 512 * 1024:
+        return []
+    cribs: list[tuple[str, bytes]] = [
+        ("PNG", b"\x89PNG\r\n\x1a\n"),
+        ("PDF", b"%PDF-1."),
+        ("ZIP", b"PK\x03\x04"),
+        ("GZIP", b"\x1f\x8b\x08\x00"),
+    ]
+    for pfx in ("flag{", "CTF{", "csaw{", "CSAW{", "picoCTF{", "wctf{", "actf{"):
+        if len(pfx) >= 4:
+            cribs.append((f"flag:{pfx}", pfx.encode("ascii")))
+
+    findings: list[Finding] = []
+    for label, crib in cribs:
+        ks_known = bytes(d ^ p for d, p in zip(data, crib))
+        bits: list[int] = []
+        for byte_val in ks_known:
+            for bit_idx in range(8):
+                bits.append((byte_val >> bit_idx) & 1)
+        poly = _berlekamp_massey_gf2(bits)
+        deg = len(poly) - 1
+        max_valid_deg = min(24, max(2, (len(bits) - 8) // 2))
+        if not (2 <= deg <= max_valid_deg):
+            continue
+        # Generate full keystream using recovered recurrence
+        gen_bits = list(bits[:deg])
+        total_bits = len(data) * 8
+        for i in range(deg, total_bits):
+            nxt = 0
+            for j in range(1, deg + 1):
+                if poly[j]:
+                    nxt ^= gen_bits[i - j]
+            gen_bits.append(nxt)
+        pt = bytearray(len(data))
+        for i in range(len(data)):
+            kb = 0
+            for bit_idx in range(8):
+                kb |= gen_bits[i * 8 + bit_idx] << bit_idx
+            pt[i] = data[i] ^ kb
+        pt_bytes = bytes(pt)
+        text = pt_bytes.decode("latin-1")
+        flags = matcher.find_flags(text)
+        printable = sum(1 for c in pt_bytes if 32 <= c <= 126 or c in (9, 10, 13)) / len(pt_bytes)
+        magic_verified = (
+            (label == "PNG" and b"IHDR" in pt_bytes[:24])
+            or (label == "PDF" and (b"obj" in pt_bytes or b"%%EOF" in pt_bytes))
+            or (label == "ZIP" and (b"PK\x01\x02" in pt_bytes or b"PK\x05\x06" in pt_bytes))
+            or (label == "GZIP" and b"DEFLATE" not in label and len(pt_bytes) >= 18)
+        )
+        if label == "GZIP":
+            import zlib as _zl
+
+            try:
+                inner_gz = _zl.decompress(pt_bytes, 16 + _zl.MAX_WBITS)
+                flags.extend(matcher.find_flags_bytes(inner_gz))
+                magic_verified = True
+            except _zl.error:
+                magic_verified = False
+
+        if flags or magic_verified or printable >= 0.90:
+            findings.append(
+                Finding(
+                    plugin="crypto",
+                    title=f"GF(2) LFSR stream recovered via Berlekamp-Massey (deg={deg}, crib={label})",
+                    detail=f"[{source}] {text[:160]!r}",
+                    confidence="high" if flags or printable >= 0.9 else "medium",
+                    flag_candidate=flags[0] if flags else None,
+                    data={"lfsr_degree": deg, "poly": poly, "crib": label},
+                )
+            )
+            if flags:
+                break
+    return findings
+
+
+def _parse_bytes_expr(expr: str) -> bytes | None:
+    expr = expr.strip()
+    m_hex = re.fullmatch(r"bytes\.fromhex\(\s*['\"]([0-9a-fA-F]+)['\"]\s*\)", expr)
+    if m_hex and len(m_hex.group(1)) % 2 == 0:
+        return bytes.fromhex(m_hex.group(1))
+    m_lit = re.fullmatch(r"b(['\"])(.*?)\1", expr)
+    if m_lit:
+        try:
+            return m_lit.group(2).encode("latin-1").decode("unicode_escape").encode("latin-1")
+        except Exception:
+            return m_lit.group(2).encode("latin-1")
+    m_bare_hex = re.fullmatch(r"['\"]([0-9a-fA-F]{16,4096})['\"]", expr)
+    if m_bare_hex and len(m_bare_hex.group(1)) % 2 == 0:
+        return bytes.fromhex(m_bare_hex.group(1))
+    return None
+
+
+def solve_symmetric_cipher_params(
+    text: str,
+    matcher: FlagMatcher,
+    extra_blobs: list[tuple[str, bytes]] | None = None,
+    source: str = "inline",
+) -> list[Finding]:
+    """Decrypt AES/DES3/ChaCha20/RC4 ciphertexts using PyCryptodome when key/IV/ct appear in challenge files."""
+    if importlib.util.find_spec("Crypto") is None:
+        return []
+    from Crypto.Cipher import AES, ARC4, DES3, ChaCha20
+    from Crypto.Util.Padding import unpad
+
+    keys: list[bytes] = []
+    ivs: list[bytes] = []
+    cts: list[bytes] = []
+
+    assign_re = re.compile(
+        r"\b(key|k|aes_key|secret|iv|nonce|ct|ciphertext|enc|encrypted|cipher)\b\s*[:=]\s*([^\r\n;#]+)",
+        re.IGNORECASE,
+    )
+    for m in assign_re.finditer(text):
+        var_name = m.group(1).lower()
+        val_bytes = _parse_bytes_expr(m.group(2))
+        if val_bytes is None:
+            # Also try pure base64 inside quotes for ciphertext
+            m_b64 = re.fullmatch(r"['\"]([A-Za-z0-9+/=]{16,4096})['\"]", m.group(2).strip())
+            if m_b64:
+                import base64 as _b64
+
+                try:
+                    val_bytes = _b64.b64decode(m_b64.group(1))
+                except Exception:
+                    val_bytes = None
+        if val_bytes is None:
+            continue
+        if var_name in ("key", "k", "aes_key", "secret") and val_bytes not in keys:
+            keys.append(val_bytes)
+        elif var_name in ("iv", "nonce") and val_bytes not in ivs:
+            ivs.append(val_bytes)
+        elif var_name in ("ct", "ciphertext", "enc", "encrypted", "cipher") and val_bytes not in cts:
+            cts.append(val_bytes)
+
+    if extra_blobs:
+        for fname, blob in extra_blobs:
+            low = fname.lower()
+            if 8 <= len(blob) <= 32 and ("key" in low or "secret" in low) and blob not in keys:
+                keys.append(blob)
+            elif len(blob) in (8, 12, 16) and ("iv" in low or "nonce" in low) and blob not in ivs:
+                ivs.append(blob)
+            elif 16 <= len(blob) <= 65536 and any(tok in low for tok in ("ct", "enc", "cipher", "flag", ".bin")):
+                if blob not in cts:
+                    cts.append(blob)
+
+    if not keys or not cts:
+        return []
+
+    findings: list[Finding] = []
+    ivs_try = ivs or [b"\x00" * 16, b"\x00" * 8]
+    for key in keys[:4]:
+        for ct in cts[:4]:
+            pt_candidates: list[tuple[str, bytes]] = []
+            if len(key) in (16, 24, 32):
+                if len(ct) % 16 == 0:
+                    try:
+                        pt_candidates.append(("AES-ECB", AES.new(key, AES.MODE_ECB).decrypt(ct)))
+                    except ValueError:
+                        pass
+                    for iv in ivs_try:
+                        if len(iv) == 16:
+                            try:
+                                pt_candidates.append(("AES-CBC", AES.new(key, AES.MODE_CBC, iv=iv).decrypt(ct)))
+                            except ValueError:
+                                pass
+                for iv in ivs_try:
+                    if len(iv) == 16:
+                        try:
+                            pt_candidates.append(("AES-CFB", AES.new(key, AES.MODE_CFB, iv=iv).decrypt(ct)))
+                            pt_candidates.append(("AES-OFB", AES.new(key, AES.MODE_OFB, iv=iv).decrypt(ct)))
+                            pt_candidates.append(("AES-CTR", AES.new(key, AES.MODE_CTR, nonce=b"", initial_value=iv).decrypt(ct)))
+                        except ValueError:
+                            pass
+                    elif 8 <= len(iv) <= 15:
+                        try:
+                            pt_candidates.append(("AES-CTR", AES.new(key, AES.MODE_CTR, nonce=iv).decrypt(ct)))
+                        except ValueError:
+                            pass
+                if len(key) == 32:
+                    for iv in ivs_try:
+                        if len(iv) in (8, 12, 24):
+                            try:
+                                pt_candidates.append(("ChaCha20", ChaCha20.new(key=key, nonce=iv).decrypt(ct)))
+                            except ValueError:
+                                pass
+            if len(key) in (16, 24) and len(ct) % 8 == 0:
+                try:
+                    pt_candidates.append(("3DES-ECB", DES3.new(key, DES3.MODE_ECB).decrypt(ct)))
+                except ValueError:
+                    pass
+            try:
+                pt_candidates.append(("RC4", ARC4.new(key).decrypt(ct)))
+            except ValueError:
+                pass
+
+            for mode_name, raw_pt in pt_candidates:
+                variants = [raw_pt]
+                try:
+                    variants.insert(0, unpad(raw_pt, 16))
+                except ValueError:
+                    pass
+                for pt in variants:
+                    if not pt:
+                        continue
+                    txt = pt.decode("utf-8", errors="ignore")
+                    flags = matcher.find_flags(txt)
+                    ratio = sum(1 for c in pt if 32 <= c <= 126 or c in (9, 10, 13)) / len(pt)
+                    if flags or ratio >= 0.90:
+                        findings.append(
+                            Finding(
+                                plugin="crypto",
+                                title=f"Decrypted symmetric ciphertext via {mode_name} (PyCryptodome)",
+                                detail=f"[{source}] {txt[:180]!r}",
+                                confidence="high" if flags else "medium",
+                                flag_candidate=flags[0] if flags else None,
+                                data={"mode": mode_name},
+                            )
+                        )
+                        return findings
+    return findings
+
+
+_EN_COMMON_TRIGRAMS = {
+    "the": 5.0, "and": 4.0, "ing": 3.5, "her": 2.5, "ere": 2.5, "ent": 2.5,
+    "tha": 2.5, "nth": 2.2, "was": 2.2, "eth": 2.0, "for": 2.5, "dth": 1.8,
+    "ion": 2.5, "tio": 2.5, "hat": 2.2, "his": 2.0, "thi": 2.2, "you": 2.0,
+    "flag": 8.0, "key": 4.0, "ctf": 5.0,
+}
+
+
+def _trigram_score(s: str) -> float:
+    low = "".join(ch for ch in s.lower() if "a" <= ch <= "z" or ch == " ")
+    score = 0.0
+    for tg, w in _EN_COMMON_TRIGRAMS.items():
+        if tg in low:
+            score += w * low.count(tg)
+    return score / max(1, len(low) / 10.0)
+
+
+def solve_substitution_cipher(
+    text: str,
+    matcher: FlagMatcher,
+    source: str = "inline",
+) -> list[Finding]:
+    """Deterministic frequency-seeded hill-climbing solver for monoalphabetic substitution ciphers."""
+    letters = [c.upper() for c in text if c.isalpha() and ord(c) < 128]
+    if len(letters) < 80 or len(letters) > 60_000:
+        return []
+    # Skip if input already looks like fluent English or source code
+    sample = text[:2000]
+    if any(tok in sample for tok in ("def ", "import ", "function ", "-----BEGIN ", "#include", "<html>")):
+        return []
+    if _trigram_score(sample) >= 5.0:
+        return []
+
+    en_freq = "ETAOINSHRDLCUMWFGYPBVKJXQZ"
+    counts: dict[str, int] = {ch: 0 for ch in en_freq}
+    for ch in letters:
+        counts[ch] += 1
+    cipher_order = sorted(en_freq, key=lambda c: (-counts[c], c))
+    mapping = {c_ch: p_ch for c_ch, p_ch in zip(cipher_order, en_freq)}
+
+    def apply_map(txt: str, mp: dict[str, str]) -> str:
+        out: list[str] = []
+        for ch in txt:
+            u = ch.upper()
+            if u in mp:
+                p = mp[u]
+                out.append(p.lower() if ch.islower() else p)
+            else:
+                out.append(ch)
+        return "".join(out)
+
+    cur_txt = apply_map(sample, mapping)
+    best_score = _trigram_score(cur_txt)
+    best_map = dict(mapping)
+
+    # Deterministic pairwise swaps over top frequent letters
+    rng = random.Random(1337)
+    for step in range(450):
+        a, b = rng.sample(en_freq[:20], 2)
+        cand_map = dict(best_map)
+        cand_map[a], cand_map[b] = cand_map[b], cand_map[a]
+        sc = _trigram_score(apply_map(sample, cand_map))
+        if sc > best_score:
+            best_score = sc
+            best_map = cand_map
+
+    decoded_full = apply_map(text[:8000], best_map)
+    flags = matcher.find_flags(decoded_full)
+    if flags or best_score >= 6.5:
+        return [
+            Finding(
+                plugin="crypto",
+                title="Monoalphabetic substitution frequency/hill-climb decode",
+                detail=f"[{source}] score={best_score:.2f} sample={decoded_full[:160]!r}",
+                confidence="high" if flags else "medium",
+                flag_candidate=flags[0] if flags else None,
+            )
+        ]
+    return []
+
+
+def solve_python_cipher_z3(
+    source_text: str,
+    ciphertext_text: str,
+    matcher: FlagMatcher,
+    source: str = "inline",
+) -> list[Finding]:
+    """Use Z3 BitVec symbolic inversion when a Python script encodes flag bytes with simple arithmetic/bitwise maps."""
+    if importlib.util.find_spec("z3") is None:
+        return []
+    if len(source_text) > 16_000 or ("ord(" not in source_text and "chr(" not in source_text):
+        return []
+    # Match single-byte loop patterns: out.append((ord(c) ^ K) + M) / [(b ^ i) for i, b in enumerate(flag)]
+    comp_re = re.search(
+        r"\[\s*([^\]]{4,80}?)\s+for\s+(?:(\w+)\s*,\s*)?(\w+)\s+in\s+(?:enumerate\()?\s*\w+\)?\s*\]",
+        source_text,
+    )
+    arr_match = re.search(r"\[(\s*\d+(?:\s*,\s*\d+){5,127}\s*)\]", ciphertext_text)
+    if not comp_re or not arr_match:
+        return []
+    expr_str = comp_re.group(1).strip()
+    idx_var = comp_re.group(2)
+    ch_var = comp_re.group(3)
+    target = [int(x.strip()) for x in arr_match.group(1).split(",")]
+    if not (6 <= len(target) <= 96):
+        return []
+
+    code = (
+        "import json, z3\n"
+        f"expr_src = {expr_str!r}\n"
+        f"idx_var = {idx_var!r}\n"
+        f"ch_var = {ch_var!r}\n"
+        f"target = {target!r}\n"
+        "s = z3.Solver()\n"
+        "bs = [z3.BitVec(f'b_{k}', 16) for k in range(len(target))]\n"
+        "for b in bs:\n"
+        "    s.add(b >= 32, b <= 126)\n"
+        "for i, t in enumerate(target):\n"
+        "    env = {ch_var: bs[i], 'ord': lambda x: x, 'int': lambda x: x}\n"
+        "    if idx_var:\n"
+        "        env[idx_var] = i\n"
+        "    val = eval(expr_src, {'__builtins__': {}}, env)\n"
+        "    s.add((val & 0xFFFF) == (t & 0xFFFF))\n"
+        "if s.check() == z3.sat:\n"
+        "    m = s.model()\n"
+        "    print(json.dumps(''.join(chr(m[b].as_long()) for b in bs)))\n"
+    )
+    rc, out, _ = run_python_solver_isolated(code, timeout_s=5.0)
+    if rc == 0 and out.strip():
+        import json as _json
+
+        cand = _json.loads(out.strip())
+        flags = matcher.find_flags(cand)
+        return [
+            Finding(
+                plugin="crypto",
+                title="Symbolic Python cipher inverted via Z3 BitVec solver",
+                detail=f"[{source}] {cand}",
+                confidence="high" if flags else "medium",
+                flag_candidate=flags[0] if flags else None,
+            )
+        ]
+    return []
 
 
 def sympy_solve_integer_roots(coeffs_low_to_high: list[int]) -> list[int]:

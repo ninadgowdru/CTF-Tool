@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import math
 import re
@@ -198,8 +199,11 @@ def extract_fat_filesystem(
 # ---------------------------------------------------------------------------
 
 def inspect_git_objects_raw(repo_dir: Path, matcher: FlagMatcher) -> list[Finding]:
-    """Decompress loose .git/objects/* and inspect reflogs without relying solely on git CLI."""
-    git_dir = repo_dir if repo_dir.name == ".git" else (repo_dir / ".git")
+    """Decompress loose .git/objects/* (and bare git repos) and inspect reflogs without relying solely on git CLI."""
+    if repo_dir.name == ".git" or (repo_dir / "objects").is_dir():
+        git_dir = repo_dir
+    else:
+        git_dir = repo_dir / ".git"
     obj_dir = git_dir / "objects"
     if not obj_dir.is_dir():
         return []
@@ -247,15 +251,145 @@ def inspect_git_objects_raw(repo_dir: Path, matcher: FlagMatcher) -> list[Findin
                 data={"git_objects_count": obj_count},
             )
         )
+
+    # Scan .git/logs, COMMIT_EDITMSG, refs and .pack files for embedded zlib objects/flags
+    for extra_sub in ("logs", "refs"):
+        sub_p = git_dir / extra_sub
+        if sub_p.is_dir():
+            for fp in sorted(sub_p.rglob("*")):
+                if fp.is_file() and fp.stat().st_size <= 1_048_576:
+                    for fl in matcher.find_flags_bytes(fp.read_bytes()):
+                        if fl not in seen_flags:
+                            seen_flags.add(fl)
+                            findings.append(
+                                Finding(
+                                    plugin="forensics",
+                                    title=f"Flag recovered in git {extra_sub} ({fp.name})",
+                                    detail=f"`{fl}`",
+                                    confidence="high",
+                                    flag_candidate=fl,
+                                    artifact_path=str(fp),
+                                )
+                            )
+
+    pack_dir = obj_dir / "pack"
+    if pack_dir.is_dir():
+        for pack_file in sorted(pack_dir.glob("*.pack")):
+            if pack_file.stat().st_size > 16 * 1024 * 1024:
+                continue
+            pack_bytes = pack_file.read_bytes()
+            if not pack_bytes.startswith(b"PACK"):
+                continue
+            pos = 12
+            pack_hits = 0
+            while pos < len(pack_bytes) - 2 and pack_hits < 400:
+                if (pack_bytes[pos] & 0x70) == 0:
+                    pos += 1
+                    continue
+                # Scan past variable-length pack object header + optional ref/ofs delta base
+                hdr_type = (pack_bytes[pos] >> 4) & 0x7
+                cur = pos
+                while cur < len(pack_bytes) and (pack_bytes[cur] & 0x80):
+                    cur += 1
+                cur += 1
+                if hdr_type == 7:
+                    cur += 20
+                elif hdr_type == 6:
+                    while cur < len(pack_bytes) and (pack_bytes[cur] & 0x80):
+                        cur += 1
+                    cur += 1
+                if cur < len(pack_bytes) and pack_bytes[cur] == 0x78:
+                    try:
+                        dec = zlib.decompressobj()
+                        plain = dec.decompress(pack_bytes[cur : cur + 262_144], 524_288)
+                        pack_hits += 1
+                        for fl in matcher.find_flags_bytes(plain):
+                            if fl not in seen_flags:
+                                seen_flags.add(fl)
+                                findings.append(
+                                    Finding(
+                                        plugin="forensics",
+                                        title=f"Flag recovered in git packfile ({pack_file.name})",
+                                        detail=f"`{fl}`",
+                                        confidence="high",
+                                        flag_candidate=fl,
+                                        artifact_path=str(pack_file),
+                                    )
+                                )
+                        pos = cur + (len(pack_bytes[cur : cur + 262_144]) - len(dec.unused_data))
+                        continue
+                    except zlib.error:
+                        pass
+                pos += 1
     return findings
 
 
 # ---------------------------------------------------------------------------
-# 3. PDF FlateDecode Stream Decompressor
+# 3. PDF FlateDecode / ASCII85 / ASCIIHex & Inner-Object Stream Decompressor
 # ---------------------------------------------------------------------------
 
-def inspect_pdf_streams(path: Path, matcher: FlagMatcher, max_streams: int = 80) -> list[Finding]:
-    """Decompress PDF zlib/FlateDecode streams and scan recovered contents."""
+def _scan_pdf_decoded_payload(
+    plain: bytes,
+    path: Path,
+    matcher: FlagMatcher,
+    seen_flags: set[str],
+    findings: list[Finding],
+    label: str,
+) -> None:
+    for fl in matcher.find_flags_bytes(plain):
+        if fl not in seen_flags:
+            seen_flags.add(fl)
+            findings.append(
+                Finding(
+                    plugin="forensics",
+                    title=f"Flag recovered in PDF {label}",
+                    detail=f"{path.name}: `{fl}`",
+                    confidence="high",
+                    flag_candidate=fl,
+                    artifact_path=str(path),
+                )
+            )
+    # Also scan nested gzip or base64 blobs inside PDF streams
+    if plain.startswith(b"\x1f\x8b"):
+        try:
+            inner = zlib.decompress(plain, 16 + zlib.MAX_WBITS)
+            for fl in matcher.find_flags_bytes(inner):
+                if fl not in seen_flags:
+                    seen_flags.add(fl)
+                    findings.append(
+                        Finding(
+                            plugin="forensics",
+                            title=f"Flag recovered in gzipped PDF {label}",
+                            detail=f"{path.name}: `{fl}`",
+                            confidence="high",
+                            flag_candidate=fl,
+                            artifact_path=str(path),
+                        )
+                    )
+        except zlib.error:
+            pass
+    for b64_m in re.finditer(rb"[A-Za-z0-9+/]{24,}={0,2}", plain[:262_144]):
+        try:
+            raw_b64 = base64.b64decode(b64_m.group(0))
+            for fl in matcher.find_flags_bytes(raw_b64):
+                if fl not in seen_flags:
+                    seen_flags.add(fl)
+                    findings.append(
+                        Finding(
+                            plugin="forensics",
+                            title=f"Flag recovered in Base64 inside PDF {label}",
+                            detail=f"{path.name}: `{fl}`",
+                            confidence="high",
+                            flag_candidate=fl,
+                            artifact_path=str(path),
+                        )
+                    )
+        except Exception:
+            pass
+
+
+def inspect_pdf_streams(path: Path, matcher: FlagMatcher, max_streams: int = 200) -> list[Finding]:
+    """Decompress PDF FlateDecode, ASCII85, and ASCIIHex streams and scan recovered contents."""
     raw = path.read_bytes()
     if not raw.startswith(b"%PDF-"):
         return []
@@ -268,39 +402,168 @@ def inspect_pdf_streams(path: Path, matcher: FlagMatcher, max_streams: int = 80)
         if decompressed_count >= max_streams:
             break
         blob = m.group(1)
-        if len(blob) > 2_097_152:
+        if len(blob) > 12_582_912:
             continue
-        for wbits in (15, -15):
+        dict_ctx = raw[max(0, m.start() - 300) : m.start()]
+        plain: bytes | None = None
+        label = "FlateDecode stream"
+
+        if b"ASCIIHexDecode" in dict_ctx:
+            hex_clean = re.sub(rb"[^0-9a-fA-F]", b"", blob.split(b">", 1)[0])
+            if len(hex_clean) >= 4 and len(hex_clean) % 2 == 0:
+                plain = bytes.fromhex(hex_clean.decode("ascii"))
+                label = "ASCIIHexDecode stream"
+        elif b"ASCII85Decode" in dict_ctx:
             try:
-                plain = zlib.decompress(blob, wbits)
-                decompressed_count += 1
-                for fl in matcher.find_flags_bytes(plain):
-                    if fl not in seen_flags:
-                        seen_flags.add(fl)
-                        findings.append(
-                            Finding(
-                                plugin="forensics",
-                                title="Flag recovered in PDF FlateDecode stream",
-                                detail=f"{path.name}: `{fl}`",
-                                confidence="high",
-                                flag_candidate=fl,
-                                artifact_path=str(path),
-                            )
-                        )
-                break
-            except zlib.error:
-                continue
+                plain = base64.a85decode(blob.strip(), adobe=True)
+                label = "ASCII85Decode stream"
+            except Exception:
+                plain = None
+
+        if plain is None:
+            for wbits in (15, -15):
+                try:
+                    plain = zlib.decompress(blob, wbits)
+                    break
+                except zlib.error:
+                    continue
+        else:
+            # Handle layered ASCII85/Hex -> FlateDecode
+            for wbits in (15, -15):
+                try:
+                    plain = zlib.decompress(plain, wbits)
+                    label = f"{label}+Flate"
+                    break
+                except zlib.error:
+                    continue
+
+        if plain is not None:
+            decompressed_count += 1
+            _scan_pdf_decoded_payload(plain, path, matcher, seen_flags, findings, label)
 
     if decompressed_count:
         findings.append(
             Finding(
                 plugin="forensics",
-                title="PDF FlateDecode streams unpacked",
-                detail=f"{path.name}: unpacked {decompressed_count} zlib stream(s)",
+                title="PDF FlateDecode/encoded streams unpacked",
+                detail=f"{path.name}: unpacked {decompressed_count} stream(s)",
                 confidence="info",
                 artifact_path=str(path),
             )
         )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# 3b. Streaming Large Disk Image & ext2/3/4 Directory/Flag Scanner
+# ---------------------------------------------------------------------------
+
+def inspect_disk_stream_and_ext(
+    path: Path,
+    matcher: FlagMatcher,
+    max_scan_bytes: int = 256 * 1024 * 1024,
+) -> list[Finding]:
+    """Stream large disk images (MBR/GPT/ext2-4/raw blocks) up to 256MB without OOM."""
+    try:
+        fsize = path.stat().st_size
+    except OSError:
+        return []
+    if fsize <= 0:
+        return []
+
+    findings: list[Finding] = []
+    seen_flags: set[str] = set()
+    chunk_size = 2 * 1024 * 1024
+    overlap = 4096
+    gz_carved = 0
+
+    with path.open("rb") as fh:
+        head = fh.read(min(fsize, 2 * 1024 * 1024))
+        ext_filenames: list[str] = []
+        # Check ext2/3/4 superblock at offset 0x400 or MBR partitions
+        candidate_offsets = [0]
+        if len(head) >= 512 and head[510:512] == b"\x55\xaa":
+            for pe in range(4):
+                entry = head[446 + pe * 16 : 462 + pe * 16]
+                lba_start = struct.unpack("<I", entry[8:12])[0]
+                if 0 < lba_start < 1_000_000:
+                    candidate_offsets.append(lba_start * 512)
+        for base in candidate_offsets:
+            if base + 0x464 <= len(head) and head[base + 0x438 : base + 0x43A] == b"\x53\xef":
+                # Scan first 2MB for printable ext2 directory entry filenames (`\x01|\x02` file_type)
+                for off in range(base + 0x800, min(len(head) - 12, base + 512 * 1024), 4):
+                    inode_n, rec_len, name_len, ftype = struct.unpack("<IHBB", head[off : off + 8])
+                    if inode_n > 0 and 8 <= rec_len <= 264 and rec_len % 4 == 0 and 1 <= name_len <= rec_len - 8 and ftype in (1, 2):
+                        raw_nm = head[off + 8 : off + 8 + name_len]
+                        if all(32 <= b <= 126 for b in raw_nm) and b"/" not in raw_nm:
+                            nm = raw_nm.decode("ascii")
+                            if nm not in (".", "..") and nm not in ext_filenames and len(ext_filenames) < 40:
+                                ext_filenames.append(nm)
+        if ext_filenames:
+            findings.append(
+                Finding(
+                    plugin="forensics",
+                    title="ext2/3/4 directory filenames recovered",
+                    detail=f"{path.name}: {', '.join(ext_filenames[:20])}",
+                    confidence="info",
+                    artifact_path=str(path),
+                    data={"ext_filenames": ext_filenames},
+                )
+            )
+
+        # Streaming chunked scan across disk image up to max_scan_bytes
+        fh.seek(0)
+        offset = 0
+        tail = b""
+        limit = min(fsize, max_scan_bytes)
+        while offset < limit:
+            buf = fh.read(chunk_size)
+            if not buf:
+                break
+            window = tail + buf
+            for fl in matcher.find_flags_bytes(window):
+                if fl not in seen_flags:
+                    seen_flags.add(fl)
+                    findings.append(
+                        Finding(
+                            plugin="forensics",
+                            title="Flag recovered in streaming disk image scan",
+                            detail=f"{path.name} @ ~0x{max(0, offset - len(tail)):x}: `{fl}`",
+                            confidence="high",
+                            flag_candidate=fl,
+                            artifact_path=str(path),
+                        )
+                    )
+            # Check carved gzip blocks (up to 8 blocks) inside unallocated disk slack
+            if gz_carved < 8:
+                gpos = 0
+                while gz_carved < 8:
+                    gpos = window.find(b"\x1f\x8b\x08", gpos)
+                    if gpos < 0:
+                        break
+                    try:
+                        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        plain = dec.decompress(window[gpos : gpos + 262_144], 524_288)
+                        if plain:
+                            gz_carved += 1
+                            for fl in matcher.find_flags_bytes(plain):
+                                if fl not in seen_flags:
+                                    seen_flags.add(fl)
+                                    findings.append(
+                                        Finding(
+                                            plugin="forensics",
+                                            title="Flag recovered in carved gzip stream on disk",
+                                            detail=f"{path.name}: `{fl}`",
+                                            confidence="high",
+                                            flag_candidate=fl,
+                                            artifact_path=str(path),
+                                        )
+                                    )
+                    except zlib.error:
+                        pass
+                    gpos += 4
+            tail = buf[-overlap:] if len(buf) >= overlap else buf
+            offset += len(buf)
     return findings
 
 

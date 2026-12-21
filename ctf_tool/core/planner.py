@@ -55,9 +55,10 @@ def plan_strategy(
     has_archive = any(
         any(
             tok in a.magic_type.lower()
-            for tok in ("zip archive", "tar archive", "gzip archive", "xz archive", "bzip2 archive")
+            for tok in ("zip archive", "tar archive", "gzip archive", "xz archive", "bzip2 archive", "compressed")
         )
         or a.path.suffix.lower() in {".zip", ".tar", ".tgz", ".gz", ".xz"}
+        or any(ext in a.path.name.lower() for ext in (".tar.", ".tgz", ".zip", ".xz"))
         for a in ctx.artifacts
     )
 

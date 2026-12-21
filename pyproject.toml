@@ -11,6 +11,27 @@ license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+engines = [
+    "z3-solver>=4.12",
+    "sympy>=1.12",
+    "pycryptodome>=3.19",
+    "capstone>=5.0",
+    "pyelftools>=0.30",
+    "pefile>=2023.2.7",
+    "pillow>=10.0",
+    "scapy>=2.5",
+]
+symbolic = [
+    "angr>=9.2",
+    "bitstring>=4.0,<5.0",
+    "pycparser>=3.0,<3.1",
+    "pydemumble<0.1; sys_platform == 'win32'",
+]
+all = [
+    "ctf-tool[engines,symbolic]",
+]
+
 [project.scripts]
 ctf-tool = "ctf_tool.cli:main"
 

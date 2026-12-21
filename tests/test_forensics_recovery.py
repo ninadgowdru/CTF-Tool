@@ -120,3 +120,61 @@ def test_wav_dtmf_tone_decoding(tmp_path: Path) -> None:
     rep = execute_pipeline(ChallengeContext(files=[wav_path]), reg)
     forensics_res = [r for r in rep.results if r.plugin_name == "forensics"][0]
     assert any(f.data.get("dtmf") == "1590" for f in forensics_res.findings)
+
+
+def test_tcp_stream_reassembly_pil_stego_and_ext_disk_scan(tmp_path: Path) -> None:
+    import importlib.util
+    from ctf_tool.core.flag import FlagMatcher
+    from ctf_tool.plugins.forensics import inspect_pcap
+
+    # 1. Out-of-order TCP stream containing gzipped HTTP flag payload
+    gz_body = zlib.compress(b"HTTP/1.1 200 OK\r\n\r\nCTF{tcp_stream_gzip_ok}", wbits=16 + zlib.MAX_WBITS)
+    mid = len(gz_body) // 2
+    seg1 = gz_body[:mid]
+    seg2 = gz_body[mid:]
+
+    def _tcp_frame(seq_n: int, payload: bytes) -> bytes:
+        eth = b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\x08\x00"
+        ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 40 + len(payload), 1, 0, 64, 6, 0, b"\x0a\x00\x00\x01", b"\x0a\x00\x00\x02")
+        tcp = struct.pack(">HHIIHHHH", 12345, 80, seq_n, 1, 0x5018, 8192, 0, 0)
+        return eth + ip + tcp + payload
+
+    pkt2 = _tcp_frame(1000 + mid, seg2)
+    pkt1 = _tcp_frame(1000, seg1)
+    pcap_path = tmp_path / "stream.pcap"
+    ghdr = struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+    recs = b"".join(struct.pack("<IIII", 0, 0, len(pk), len(pk)) + pk for pk in (pkt2, pkt1))
+    pcap_path.write_bytes(ghdr + recs)
+
+    pcap_hits = inspect_pcap(pcap_path, FlagMatcher(prefix="CTF"))
+    assert any(f.flag_candidate == "CTF{tcp_stream_gzip_ok}" for f in pcap_hits)
+
+    # 2. Pillow PNG channel bit-plane extraction
+    if importlib.util.find_spec("PIL") is not None:
+        from PIL import Image
+        from ctf_tool.plugins.forensics import inspect_image_bitplanes_pil
+
+        secret = b"CTF{pil_bitplane_stego_ok}\x00"
+        bits = [(b >> (7 - i)) & 1 for b in secret for i in range(8)]
+        img = Image.new("RGB", (64, 8), (120, 120, 120))
+        px = list(img.getdata())
+        for idx, bit in enumerate(bits):
+            r, g, b = px[idx]
+            px[idx] = ((r & ~1) | bit, g, b)
+        img.putdata(px)
+        png_path = tmp_path / "stego.png"
+        img.save(png_path)
+        pil_hits = inspect_image_bitplanes_pil(png_path, FlagMatcher(prefix="CTF"))
+        assert any(f.flag_candidate == "CTF{pil_bitplane_stego_ok}" for f in pil_hits)
+
+    # 3. Streaming disk scan with ext2 signature + embedded gzip block
+    from ctf_tool.plugins.forensics_recovery import inspect_disk_stream_and_ext
+
+    disk = bytearray(128 * 1024)
+    disk[0x438:0x43A] = b"\x53\xef"
+    gz_flag = zlib.compress(b"hidden_in_slack: CTF{ext_stream_gzip_ok}", wbits=16 + zlib.MAX_WBITS)
+    disk[65536 : 65536 + len(gz_flag)] = gz_flag
+    disk_path = tmp_path / "raw_ext.img"
+    disk_path.write_bytes(bytes(disk))
+    disk_hits = inspect_disk_stream_and_ext(disk_path, FlagMatcher(prefix="CTF"))
+    assert any(f.flag_candidate == "CTF{ext_stream_gzip_ok}" for f in disk_hits)

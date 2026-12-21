@@ -7,7 +7,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-2EA44F)](#design-principles)
 [![Plugins](https://img.shields.io/badge/Plugins-7%20Built--in%20%2B%20Custom-F97316)](#plugin-capabilities)
-[![Tests](https://img.shields.io/badge/Tests-72%20Passing-2EA44F)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-74%20Passing-2EA44F)](#development--testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-EAB308)](LICENSE)
 
 [Quick Start](#quick-start) • [Architecture](#architecture) • [Plugins](#plugin-capabilities) • [CLI Reference](#cli-reference) • [Benchmark](#nyu_ctf_bench-evaluation) • [Extending](#extending-with-custom-plugins)
@@ -39,8 +39,9 @@ cd CTF-Tool
 # Run zero-install with uv (Python 3.11+)
 uv run python -m ctf_tool list-plugins
 
-# Or install editable for global `ctf-tool` command access
+# Or install editable (core stdlib-only, or with optional solver/symbolic engines)
 pip install -e .
+pip install -e ".[all]"  # Adds Z3, SymPy, PyCryptodome, Capstone, pyelftools, pefile, Pillow, Scapy, angr
 ctf-tool --help
 ```
 
@@ -222,7 +223,7 @@ Evaluated offline (`allow_network=False`, zero `test`-split leakage, without rea
 | **Top-3 Classification Accuracy** | **55 / 57 (96.5%)** | **15 / 15 (100.0%)** |
 | **Exact Flag Recovery (Verified)** | **7 / 57 (12.3%)** | **4 / 15 (26.7%)** |
 | **Challenges with Actionable Findings** | **56 / 57 (98.2%)** | **15 / 15 (100.0%)** |
-| **Median / p95 Solve Time** | `290.9 ms / 4866.5 ms` | `185.2 ms / 1383.5 ms` |
+| **Median / p95 Solve Time** | `253.1 ms / 5418.0 ms` | `185.2 ms / 1383.5 ms` |
 
 <details>
 <summary><strong>Per-Category Breakdown (`development` split)</strong></summary>
@@ -320,7 +321,7 @@ CTF-Tool/
 │       ├── rev.py                       # Native/Intel HEX/bytecode/APK analyzers & rodata decoders
 │       ├── rev_solvers.py               # AST/AC-3 flag-checker solver, packed-int & Z3/Ghidra/angr
 │       └── web.py                       # JWT, HTTP transcript audit, static SAST rules, passive GET
-└── tests/                               # 72 unit & end-to-end pytest tests
+└── tests/                               # 74 unit & end-to-end pytest tests
 ```
 
 ---
@@ -328,10 +329,10 @@ CTF-Tool/
 ## Development & Testing
 
 ```bash
-uv run --with pytest pytest -v
+uv run --no-sync --with pytest pytest -v
 ```
 
-Latest verified test run: `72 passed in 3.46s`.
+Latest verified test run: `74 passed in 36.85s`.
 
 ---
 

@@ -486,29 +486,73 @@ def audit_c_source(text: str, source: str) -> list[Finding]:
 
 
 def audit_binary_gadget_surface(path: Path, info: dict[str, Any]) -> list[Finding]:
-    """Count defensive return-oriented gadget primitives in executable ELF/PE bytes (no chain generation)."""
-    if info.get("arch") not in ("x86_64", "x86"):
+    """Count defensive return-oriented gadget primitives & sinks in executable ELF/PE bytes (no chain generation)."""
+    if info.get("arch") not in ("x86_64", "x86", "AArch64", "ARM"):
         return []
-    blob = path.read_bytes()[:2_097_152]
-    ret_cnt = blob.count(b"\xc3")
-    pop_rdi_cnt = blob.count(b"\x5f\xc3")
-    pop_rsi_cnt = blob.count(b"\x5e\xc3")
-    syscall_cnt = blob.count(b"\x0f\x05") if info.get("arch") == "x86_64" else blob.count(b"\xcd\x80")
+    raw = path.read_bytes()[:4_194_304]
+    code_region = raw
+    exec_label = "raw-scan"
+    plt_sinks: list[str] = []
+    win_syms: list[str] = []
+
+    if raw[:4] == b"\x7fELF" and importlib.util.find_spec("elftools") is not None:
+        import io as _io
+        from elftools.elf.elffile import ELFFile
+
+        try:
+            elf = ELFFile(_io.BytesIO(raw))
+            text_sec = elf.get_section_by_name(".text")
+            if text_sec is not None:
+                code_region = bytes(text_sec.data())[:2_097_152]
+                exec_label = ".text (pyelftools)"
+            sink_set = {"gets", "strcpy", "strcat", "sprintf", "vsprintf", "scanf", "sscanf", "read", "system", "execve", "mprotect", "printf", "malloc", "free"}
+            for sname in (".symtab", ".dynsym"):
+                symtab = elf.get_section_by_name(sname)
+                if symtab is not None:
+                    for sym in symtab.iter_symbols():
+                        nm = (sym.name or "").lstrip("_")
+                        base_nm = nm.split("@", 1)[0]
+                        if base_nm in sink_set and base_nm not in plt_sinks:
+                            plt_sinks.append(base_nm)
+                        if any(w in base_nm.lower() for w in ("win", "flag", "shell", "backdoor", "secret")) and base_nm not in win_syms:
+                            win_syms.append(base_nm)
+        except Exception:
+            pass
+
+    ret_cnt = code_region.count(b"\xc3")
+    pop_rdi_cnt = code_region.count(b"\x5f\xc3")
+    pop_rsi_cnt = code_region.count(b"\x5e\xc3")
+    syscall_cnt = code_region.count(b"\x0f\x05") if info.get("arch") == "x86_64" else code_region.count(b"\xcd\x80")
+    cs_avail = importlib.util.find_spec("capstone") is not None
     pwn_avail = importlib.util.find_spec("pwn") is not None
     cet_note = "mitigated by CET IBT/SHSTK" if (info.get("cet_ibt") and info.get("cet_shstk")) else "recommend `-fcf-protection=full`"
-    return [
+
+    out = [
         Finding(
             plugin="pwn",
             title="Control-flow / gadget density defensive audit",
             detail=(
-                f"{path.name} ({info['arch']}): ret={ret_cnt}, pop_rdi_ret={pop_rdi_cnt}, "
-                f"pop_rsi_ret={pop_rsi_cnt}, syscall={syscall_cnt}; {cet_note} (pwntools_installed={pwn_avail})"
+                f"{path.name} ({info['arch']}, {exec_label}): ret={ret_cnt}, pop_rdi_ret={pop_rdi_cnt}, "
+                f"pop_rsi_ret={pop_rsi_cnt}, syscall={syscall_cnt}; {cet_note} "
+                f"(capstone={cs_avail}, pwntools={pwn_avail})"
             ),
             confidence="info",
             artifact_path=str(path),
-            data={"ret": ret_cnt, "pop_rdi_ret": pop_rdi_cnt, "pop_rsi_ret": pop_rsi_cnt, "syscall": syscall_cnt},
+            data={"ret": ret_cnt, "pop_rdi_ret": pop_rdi_cnt, "pop_rsi_ret": pop_rsi_cnt, "syscall": syscall_cnt, "sinks": plt_sinks, "win_syms": win_syms},
         )
     ]
+    if plt_sinks or win_syms:
+        out.append(
+            Finding(
+                plugin="pwn",
+                title="ELF imported sinks & target symbols (pyelftools)",
+                detail=f"{path.name}: sinks={plt_sinks[:12]}, target_syms={win_syms[:10]}",
+                confidence="medium" if ("gets" in plt_sinks or win_syms) else "info",
+                artifact_path=str(path),
+                data={"sinks": plt_sinks, "win_syms": win_syms},
+            )
+        )
+    return out
 
 
 def audit_sandbox_config(text: str, source: str) -> list[Finding]:

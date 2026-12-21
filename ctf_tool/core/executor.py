@@ -30,6 +30,12 @@ _CODE_NOISE_PREFIXES = frozenset(
         "error", "match", "regex", "pattern", "template", "media", "keyframes", "page",
         "try", "catch", "finally", "do", "eval", "throw", "new", "delete", "with", "yield",
         "module", "namespace", "package", "trait", "impl",
+        "in", "out", "on", "off", "section", "summary", "hover", "active", "focus",
+        "visited", "strong", "dfn", "sup", "sub", "main", "aside", "article", "footer",
+        "header", "nav", "figure", "figcaption", "kbd", "samp", "abbr", "mark", "input",
+        "button", "select", "textarea", "label", "form", "svg", "canvas", "video", "audio",
+        "blockquote", "pre", "code", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6",
+        "th", "td", "tr", "dl", "dt", "dd", "em", "br", "hr",
     }
 )
 
@@ -92,14 +98,21 @@ def extract_safe_intermediate_artifacts(
                             dest.parent.mkdir(parents=True, exist_ok=True)
                             dest.write_bytes(blob)
                             total_bytes += len(blob)
-                            # Keep .git repos noted for inspect_git_repo without flooding file list
-                            if "/.git/" in member.name.replace("\\", "/") or member.name.startswith(".git/"):
+                            # Keep .git / bare-git repos noted for inspect_git_repo without flooding file list
+                            norm_m = member.name.replace("\\", "/")
+                            if "/.git/" in norm_m or norm_m.startswith(".git/"):
                                 git_root = dest
                                 while git_root.name != ".git" and git_root != sub_root:
                                     git_root = git_root.parent
                                 repo_parent = git_root.parent
                                 if git_root.name == ".git" and repo_parent not in extracted_git_dirs:
                                     extracted_git_dirs.append(repo_parent)
+                            elif "/objects/" in norm_m or norm_m.startswith("objects/"):
+                                git_root = dest
+                                while git_root.name != "objects" and git_root != sub_root:
+                                    git_root = git_root.parent
+                                if git_root.name == "objects" and git_root.parent not in extracted_git_dirs:
+                                    extracted_git_dirs.append(git_root.parent)
                             else:
                                 extracted_files.append(dest)
                     continue
@@ -249,6 +262,17 @@ def verify_flag_candidate(
         or inner.startswith(("%", "#"))
         or "%}" in candidate
         or (":" in inner and ";" in inner)
+        or (
+            not flag_prefix
+            and ":" in inner
+            and not inner.lower().startswith(("http:", "https:"))
+            and (
+                "," in inner
+                or "!0" in inner
+                or "!1" in inner
+                or re.fullmatch(r"[a-zA-Z-]{2,24}:[0-9a-zA-Z_.#%!-]+", inner)
+            )
+        )
         or any(tok in inner for tok in ("<?", "?>", "$_", "->", "=>", "::", "&&", "||", "  "))
     ):
         return {
@@ -298,7 +322,7 @@ def verify_flag_candidate(
             base_conf *= 0.65
             reasons.append(f"prefix mismatch ({prefix_part} != {flag_prefix})")
 
-    # Reject noisy classical transform hits on source/arbitrary strings containing syntax punctuation/spaces
+    # Reject noisy classical/XOR transform hits on source/binary garbage when prefix isn't explicit
     is_classical_transform = any(k in title_low for k in ("rot47", "railfence(", "reverse", "atbash", "caesar(", "affine("))
     if is_classical_transform and (
         not re.fullmatch(r"[A-Za-z0-9_!?\-.@]+", inner)
@@ -312,6 +336,23 @@ def verify_flag_candidate(
             "evidence": finding.title,
             "rejected_reason": "Classical transform hit contains non-flag punctuation/whitespace",
         }
+
+    known_ctf_prefixes = {"flag", "ctf", "csaw", "picoctf", "wctf", "actf", "htb", "ductf", "ictf", "nactf", "key", "pass", "secret"}
+    if "xor" in title_low and not flag_prefix and p_low not in known_ctf_prefixes:
+        if (
+            len(inner) < 6
+            or not re.fullmatch(r"[A-Za-z]{3,12}", prefix_part)
+            or not re.fullmatch(r"[A-Za-z0-9_!?\-.@ ]+", inner)
+            or not re.search(r"[A-Za-z]{3,}", inner)
+        ):
+            return {
+                "flag": candidate,
+                "verified": False,
+                "confidence_score": 0.1,
+                "plugin": finding.plugin,
+                "evidence": finding.title,
+                "rejected_reason": "Speculative XOR hit lacks standard flag prefix or readable inner payload",
+            }
 
     # Penalize random Caesar shifts on arbitrary strings unless short/sensible or matched prefix
     if "caesar(" in title_low and not flag_prefix and not re.search(r"[a-z]{3,}|_", inner):
