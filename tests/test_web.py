@@ -1,0 +1,43 @@
+"""Tests for the WebPlugin (JWT decoding and HTML artifact inspection)."""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+
+from ctf_tool.core.flag import FlagMatcher
+from ctf_tool.core.models import ChallengeContext
+from ctf_tool.core.triage import triage_file
+from ctf_tool.plugins.web import WebPlugin, inspect_html_artifacts, inspect_jwts
+
+
+def _b64url(obj: dict[str, object]) -> str:
+    raw = json.dumps(obj, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def test_jwt_audit() -> None:
+    token = f"{_b64url({'alg': 'none', 'typ': 'JWT'})}.{_b64url({'user': 'guest', 'flag': 'CTF{jwt_claims}'})}."
+    findings = inspect_jwts(f"Authorization: Bearer {token}", FlagMatcher(prefix="CTF"), "inline")
+    assert len(findings) == 1
+    assert findings[0].flag_candidate == "CTF{jwt_claims}"
+    assert "alg=none" in findings[0].data["issues"]
+    assert "missing exp" in findings[0].data["issues"]
+
+
+def test_html_comment_and_sourcemap(tmp_path: Path) -> None:
+    html = tmp_path / "index.html"
+    html.write_text(
+        "<html><!-- debug: CTF{html_comment_flag} --><script>//# sourceMappingURL=app.js.map</script></html>",
+        encoding="utf-8",
+    )
+    findings = inspect_html_artifacts(html.read_text(), FlagMatcher(prefix="CTF"), "index.html")
+    assert any(f.flag_candidate == "CTF{html_comment_flag}" for f in findings)
+    assert any("Source map" in f.title for f in findings)
+
+    art, _ = triage_file(html, FlagMatcher(prefix="CTF"))
+    ctx = ChallengeContext(files=[html], artifacts=[art], flag_prefix="CTF")
+    res = WebPlugin().run(ctx)
+    assert res.ran
+    assert any(f.flag_candidate == "CTF{html_comment_flag}" for f in res.findings)

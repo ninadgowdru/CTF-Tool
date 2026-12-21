@@ -1,0 +1,64 @@
+# CTF-Tool
+
+A modular, zero-dependency Python 3.11+ CLI framework for Jeopardy-style CTF **triage, decoding, forensics extraction, and static analysis**.
+
+## Architecture
+
+- **Universal Triage (`ctf_tool/core/triage.py`)**: Magic-byte file detection, Shannon entropy, SHA256/MD5 hashes, ASCII/UTF-16LE string extraction, flag regex + encoded prefix hints, embedded signature scanning, and safe ZIP/TAR metadata listing.
+- **Plugin System (`ctf_tool/plugins/`)**:
+  - `crypto`: Recursive BFS encoding pipeline (Base64, Base32, Hex, Binary, Morse, URL, ROT13/Caesar), single-byte XOR frequency solver, and textbook RSA math solver (given `p,q`, small `e` root, shared modulus GCD, Wiener's attack, Fermat factorization).
+  - `forensics`: Pure-Python PNG chunk/metadata/trailing-EOF/LSB extractor, JPEG/PDF trailing-EOF detector, and classic PCAP payload parser.
+  - `rev`: Pure-Python ELF32/ELF64 and PE32/PE32+ header, section, symbol, and static keyword inspector.
+  - `pwn`: Pure-Python ELF hardening/mitigation checker (`NX`, `PIE`, `RELRO`, `Stack Canary`) and imported C API inventory.
+  - `web`: JWT decoder & configuration audit, HTML comment & source-map extractor, and optional passive HTTP GET header audit (`--allow-network`).
+- **Custom Plugins**: Drop any `.py` subclass of `BasePlugin` into a folder and load it with `--plugin-dir`.
+
+## Usage
+
+Run directly with `uv` (or install via `pip install -e .`):
+
+```powershell
+# List registered plugins
+uv run python -m ctf_tool list-plugins
+
+# Analyze challenge files with an expected flag prefix
+uv run python -m ctf_tool analyze .\challenge.png --flag-prefix CTF
+
+# Decode layered text inline
+uv run python -m ctf_tool decode "SU5LRU02M0lNVldHWTMyN081WFhFM0RFUFU9PT09PT0=" --flag-prefix CTF
+
+# Run specific categories and output JSON
+uv run python -m ctf_tool analyze .\challenge.bin -c rev,pwn --json -o report.json
+```
+
+## Extending with Custom Plugins
+
+Create `my_plugins/custom.py`:
+
+```python
+from ctf_tool.core.models import ChallengeContext, Finding, PluginResult
+from ctf_tool.plugins.base import BasePlugin
+
+
+class MyCustomPlugin(BasePlugin):
+    name = "custom"
+    category = "misc"
+    description = "Custom challenge helper"
+
+    def applies_to(self, ctx: ChallengeContext) -> bool:
+        return bool(ctx.artifacts)
+
+    def run(self, ctx: ChallengeContext) -> PluginResult:
+        return PluginResult(
+            plugin_name=self.name,
+            category=self.category,
+            ran=True,
+            findings=[Finding(plugin=self.name, title="Checked", detail="Done")],
+        )
+```
+
+Then run:
+
+```powershell
+uv run python -m ctf_tool analyze .\file.bin --plugin-dir .\my_plugins
+```
