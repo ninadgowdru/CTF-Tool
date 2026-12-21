@@ -231,6 +231,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         split=args.split,
         categories=categories,
         limit=args.limit,
+        timeout_s=args.timeout,
     )
     payload = asdict(summary)
     if args.output:
@@ -240,25 +241,40 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         return 0
 
     total = summary.total_challenges
-    cls_pct = (summary.classification_correct / total * 100.0) if total else 0.0
-    print(f"=== NYU_CTF_Bench Evaluation ({summary.split}) ===")
-    print(f"Total challenges:       {total}")
-    print(f"Classification correct: {summary.classification_correct}/{total} ({cls_pct:.1f}%)")
-    print(f"Challenges w/ findings: {summary.with_findings}/{total}")
-    print(f"Auto flags recovered:   {summary.flags_recovered}/{total}")
-    print("\nBy category:")
-    for cat, stats in sorted(summary.by_category.items()):
-        ct = stats["total"]
-        cp = (stats["classified"] / ct * 100.0) if ct else 0.0
+    cls_pct = summary.classification_accuracy * 100.0
+    top3_pct = summary.top3_accuracy * 100.0
+    solve_pct = summary.solver_success_rate * 100.0
+    print(f"=== CTF-Tool Benchmark Evaluation ({summary.split}) ===")
+    print(f"Total challenges:          {total}")
+    print(f"Top-1 classification:      {summary.classification_correct}/{total} ({cls_pct:.1f}%)")
+    print(f"Top-3 classification:      {summary.top3_correct_count}/{total} ({top3_pct:.1f}%)")
+    print(f"Exact flag recovery:       {summary.flags_recovered}/{total} ({solve_pct:.1f}%)")
+    print(f"Challenges w/ findings:    {summary.with_findings}/{total} (triage/audit only; not counted as solved)")
+    print(f"False-positive flag cands: {summary.false_positive_flags_total}")
+    print(f"Median / p95 solve time:   {summary.median_solve_ms:.1f} ms / {summary.p95_solve_ms:.1f} ms | Timeouts: {summary.timeout_count}")
+    if summary.contamination_report.get("overlap_count"):
+        print(f"[WARN] Split contamination detected: {summary.contamination_report['overlaps']}")
+
+    print("\nPer-category Precision / Recall / F1 / Solve:")
+    for cat, pm in sorted(summary.per_category_metrics.items()):
         print(
-            f"  {cat:10s} | total={ct:2d} | classified={stats['classified']:2d} ({cp:5.1f}%) "
-            f"| findings={stats['findings']:2d} | flags={stats['flags']:2d}"
+            f"  {cat:10s} | n={pm['support']:2d} | P={pm['precision']:.2f} R={pm['recall']:.2f} "
+            f"F1={pm['f1']:.2f} | top3={pm['top3_hits']:2d} | solved={pm['exact_flags']:2d} | fp={pm['false_positive_flags']:2d}"
         )
+
+    if summary.confusion_matrix:
+        cols = sorted({c for r in summary.confusion_matrix.values() for c in r} | set(summary.confusion_matrix.keys()))
+        print("\nConfusion Matrix (rows=true, cols=pred):")
+        print("  " + f"{'true/pred':10s} " + " ".join(f"{c[:6]:>6s}" for c in cols))
+        for t_cat in cols:
+            row = summary.confusion_matrix.get(t_cat, {})
+            print("  " + f"{t_cat[:10]:10s} " + " ".join(f"{row.get(c, 0):6d}" for c in cols))
+
     misses = [e for e in summary.entries if not e.category_correct]
     if misses:
         print(f"\nMisclassified ({len(misses)}):")
         for e in misses[:20]:
-            print(f"  {e.challenge_id}: true={e.true_category} -> pred={e.predicted_category} (files={e.files_analyzed})")
+            print(f"  {e.challenge_id}: true={e.true_category} -> pred={e.predicted_category} top3={e.top3_categories} (files={e.files_analyzed})")
     return 0
 
 
@@ -343,7 +359,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bench = sub.add_parser("benchmark", help="Evaluate classifier, triage, and plugins on NYU_CTF_Bench or directory archives")
     p_bench.add_argument("path", help="Local path to NYU_CTF_Bench or category-structured archive")
-    p_bench.add_argument("--split", default="development", choices=["development", "test", "directory"], help="Dataset format/split")
+    p_bench.add_argument("--split", default="development", choices=["development", "validation", "test", "directory"], help="Dataset format/split")
+    p_bench.add_argument("--timeout", type=float, default=30.0, help="Per-challenge timeout in seconds")
     p_bench.add_argument("-c", "--categories", help="Comma-separated category filter")
     p_bench.add_argument("--limit", type=int, help="Maximum challenges to evaluate")
     p_bench.add_argument("--json", action="store_true", help="Print full JSON summary to stdout")

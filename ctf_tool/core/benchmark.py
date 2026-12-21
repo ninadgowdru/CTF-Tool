@@ -1,14 +1,19 @@
-"""Benchmark harness for evaluating ctf-tool against NYU_CTF_Bench and local challenge datasets."""
+"""Benchmark harness with confusion matrix, Precision/Recall/F1, Top-3, latency & anti-contamination checks."""
 
 from __future__ import annotations
 
+import concurrent.futures
+import hashlib
 import json
+import statistics
+import subprocess
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ctf_tool.core.models import ChallengeContext
+from ctf_tool.core.models import ChallengeContext, RunReport
 from ctf_tool.core.registry import PluginRegistry
 from ctf_tool.core.runner import execute_pipeline
 
@@ -26,11 +31,18 @@ class BenchmarkEntryResult:
     duration_ms: float
     files_analyzed: int
     error: str | None = None
+    top3_categories: list[str] = field(default_factory=list)
+    top3_correct: bool = False
+    triage_findings_count: int = 0
+    plugin_findings_count: int = 0
+    false_positive_flags: int = 0
+    timed_out: bool = False
+    matched_flag: str | None = None
 
 
 @dataclass(slots=True)
 class BenchmarkSummary:
-    """Aggregated benchmark metrics across a CTF dataset split."""
+    """Aggregated reproducible benchmark metrics across a CTF dataset split."""
 
     dataset_root: str
     split: str
@@ -40,6 +52,21 @@ class BenchmarkSummary:
     with_findings: int
     by_category: dict[str, dict[str, int]] = field(default_factory=dict)
     entries: list[BenchmarkEntryResult] = field(default_factory=list)
+    top3_correct_count: int = 0
+    top3_accuracy: float = 0.0
+    classification_accuracy: float = 0.0
+    exact_flag_recovery_rate: float = 0.0
+    solver_success_rate: float = 0.0
+    false_positive_flags_total: int = 0
+    timeout_count: int = 0
+    timeout_rate: float = 0.0
+    median_solve_ms: float = 0.0
+    p95_solve_ms: float = 0.0
+    confusion_matrix: dict[str, dict[str, int]] = field(default_factory=dict)
+    per_category_metrics: dict[str, dict[str, Any]] = field(default_factory=dict)
+    contamination_report: dict[str, Any] = field(default_factory=dict)
+    evaluated_at_utc: str = ""
+    git_commit: str | None = None
 
 
 _CAT_ALIASES: dict[str, str] = {
@@ -115,10 +142,22 @@ def _load_directory_challenges(bench_root: Path) -> list[tuple[str, str, Path, d
     return items
 
 
+def _deterministic_validation_holdout(cid: str, fraction: float = 0.25) -> bool:
+    digest = hashlib.sha256(cid.encode("utf-8")).digest()
+    bucket = int.from_bytes(digest[:2], "big") / 65536.0
+    return bucket < fraction
+
+
 def _load_nyu_challenges(bench_root: Path, split: str) -> list[tuple[str, str, Path, dict[str, Any]]]:
-    """Load NYU_CTF_Bench split metadata or generic directory archive."""
+    """Load NYU_CTF_Bench split metadata (development, validation, test) or directory archive."""
     if split == "directory":
         return _load_directory_challenges(bench_root)
+
+    if split == "validation" and not (bench_root / "validation_dataset.json").is_file():
+        dev_items = _load_nyu_challenges(bench_root, "development")
+        val_items = [it for it in dev_items if _deterministic_validation_holdout(it[0])]
+        return val_items if val_items else dev_items[::4]
+
     ds_file = bench_root / f"{split}_dataset.json"
     if not ds_file.is_file():
         raise FileNotFoundError(f"Dataset file not found: {ds_file}")
@@ -135,104 +174,240 @@ def _load_nyu_challenges(bench_root: Path, split: str) -> list[tuple[str, str, P
     return items
 
 
+def _check_split_contamination(bench_root: Path, split: str, active_ids: set[str]) -> dict[str, Any]:
+    """Verify no challenge ID overlap between the active split and held-out sibling splits."""
+    sibling_ids: set[str] = set()
+    checked_splits: list[str] = []
+    for other in ("development", "validation", "test"):
+        if other == split or (split == "validation" and other == "development"):
+            continue
+        other_file = bench_root / f"{other}_dataset.json"
+        if other_file.is_file():
+            checked_splits.append(other)
+            try:
+                sibling_ids.update(json.loads(other_file.read_text(encoding="utf-8")).keys())
+            except (json.JSONDecodeError, OSError):
+                pass
+    overlaps = sorted(active_ids & sibling_ids)
+    return {
+        "checked_sibling_splits": checked_splits,
+        "overlap_count": len(overlaps),
+        "overlaps": overlaps[:25],
+        "blind_mode_enforced": True,
+    }
+
+
+def _current_git_commit() -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        return proc.stdout.strip() or None if proc.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _compute_prf1(
+    confusion: dict[str, dict[str, int]],
+    entries: list[BenchmarkEntryResult],
+) -> dict[str, dict[str, Any]]:
+    labels = sorted(set(confusion.keys()) | {cat for row in confusion.values() for cat in row})
+    metrics: dict[str, dict[str, Any]] = {}
+    for label in labels:
+        tp = confusion.get(label, {}).get(label, 0)
+        support = sum(confusion.get(label, {}).values())
+        pred_total = sum(confusion.get(true_l, {}).get(label, 0) for true_l in labels)
+        precision = (tp / pred_total) if pred_total else 0.0
+        recall = (tp / support) if support else 0.0
+        f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
+        cat_entries = [e for e in entries if e.true_category == label]
+        top3_hits = sum(1 for e in cat_entries if e.top3_correct)
+        flag_hits = sum(1 for e in cat_entries if e.flag_matched)
+        fp_flags = sum(e.false_positive_flags for e in cat_entries)
+        metrics[label] = {
+            "support": support,
+            "tp": tp,
+            "predicted_total": pred_total,
+            "precision": round(precision, 4),
+            "recall": round(recall, 4),
+            "f1": round(f1, 4),
+            "top3_hits": top3_hits,
+            "exact_flags": flag_hits,
+            "false_positive_flags": fp_flags,
+        }
+    return metrics
+
+
 def run_nyu_benchmark(
     bench_root: Path,
     split: str = "development",
     categories: set[str] | None = None,
     limit: int | None = None,
+    timeout_s: float = 30.0,
 ) -> BenchmarkSummary:
-    """Evaluate ctf-tool's classifier, triage, and plugins on an NYU_CTF_Bench split."""
+    """Evaluate classifier, triage, and plugins on NYU_CTF_Bench or a directory archive."""
     items = _load_nyu_challenges(bench_root, split)
     if categories:
-        wanted = {c.strip().lower() for c in categories if c.strip()}
+        wanted = {_normalize_category(c) for c in categories if c.strip()}
         items = [it for it in items if it[1] in wanted]
     if limit is not None and limit > 0:
         items = items[:limit]
+
+    contamination = _check_split_contamination(bench_root, split, {it[0] for it in items})
 
     registry = PluginRegistry()
     registry.load_builtin_plugins()
 
     entries: list[BenchmarkEntryResult] = []
     by_cat: dict[str, dict[str, int]] = {}
+    confusion: dict[str, dict[str, int]] = {}
     cls_ok = 0
+    top3_ok = 0
     flags_ok = 0
     with_findings = 0
+    fp_flags_total = 0
+    timeout_count = 0
+    durations: list[float] = []
 
-    for cid, true_cat, cdir, cjson in items:
-        t0 = time.perf_counter()
-        desc = str(cjson.get("description") or "")
-        expected_flag = str(cjson.get("flag") or "")
-        rel_files = cjson.get("files") or []
-        abs_files = cjson.get("abs_files") or []
-        chal_files = (
-            [Path(f) for f in abs_files if Path(f).is_file()]
-            if abs_files
-            else [cdir / f for f in rel_files if (cdir / f).is_file()]
-        )
-        port = cjson.get("internal_port")
-        service_url: str | None = None
-        if port is not None:
-            service_url = f"http://target:{port}" if port in (80, 443) else f"remote://target:{port}"
-
-        ctx = ChallengeContext(
-            files=chal_files,
-            text=desc if desc else None,
-            url=service_url,
-            allow_network=False,
-        )
-        err: str | None = None
-        pred_cat = "misc"
-        flag_hit = False
-        f_count = 0
-
-        try:
-            report = execute_pipeline(ctx, registry)
-            pred_cat = report.classification.get("primary_category", "misc") if report.classification else "misc"
-            f_count = len(report.triage_findings) + sum(len(r.findings) for r in report.results)
-            if expected_flag and expected_flag in report.flags_found:
-                flag_hit = True
-        except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}"
-
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        cat_ok = pred_cat == true_cat
-        if cat_ok:
-            cls_ok += 1
-        if flag_hit:
-            flags_ok += 1
-        if f_count > 0:
-            with_findings += 1
-
-        bucket = by_cat.setdefault(true_cat, {"total": 0, "classified": 0, "flags": 0, "findings": 0})
-        bucket["total"] += 1
-        if cat_ok:
-            bucket["classified"] += 1
-        if flag_hit:
-            bucket["flags"] += 1
-        if f_count > 0:
-            bucket["findings"] += 1
-
-        entries.append(
-            BenchmarkEntryResult(
-                challenge_id=cid,
-                true_category=true_cat,
-                predicted_category=pred_cat,
-                category_correct=cat_ok,
-                flag_matched=flag_hit,
-                findings_count=f_count,
-                duration_ms=round(elapsed_ms, 2),
-                files_analyzed=len(chal_files),
-                error=err,
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        for cid, true_cat, cdir, cjson in items:
+            t0 = time.perf_counter()
+            desc = str(cjson.get("description") or "")
+            expected_flag = str(cjson.get("flag") or "")
+            rel_files = cjson.get("files") or []
+            abs_files = cjson.get("abs_files") or []
+            chal_files = (
+                [Path(f) for f in abs_files if Path(f).is_file()]
+                if abs_files
+                else [cdir / f for f in rel_files if (cdir / f).is_file()]
             )
-        )
+            port = cjson.get("internal_port")
+            service_url: str | None = None
+            if port is not None:
+                service_url = f"http://target:{port}" if port in (80, 443) else f"remote://target:{port}"
+
+            # Strictly omit expected_flag, box hostnames, and true_category from inference context
+            ctx = ChallengeContext(
+                files=chal_files,
+                text=desc if desc else None,
+                url=service_url,
+                allow_network=False,
+                extra={"benchmark_blind": True, "excluded_challenge_id": cid},
+            )
+            err: str | None = None
+            pred_cat = "misc"
+            top3_cats: list[str] = ["misc"]
+            flag_hit = False
+            matched_flag: str | None = None
+            fp_flags = 0
+            triage_cnt = 0
+            plugin_cnt = 0
+            timed_out = False
+
+            future = executor.submit(execute_pipeline, ctx, registry)
+            try:
+                report: RunReport = future.result(timeout=timeout_s)
+                if report.classification:
+                    pred_cat = report.classification.get("primary_category", "misc")
+                    top3_cats = list(report.classification.get("top_categories") or [pred_cat])
+                triage_cnt = len(report.triage_findings)
+                plugin_cnt = sum(len(r.findings) for r in report.results)
+                if expected_flag:
+                    if expected_flag in report.flags_found:
+                        flag_hit = True
+                        matched_flag = expected_flag
+                    fp_flags = sum(1 for cand in report.flags_found if cand != expected_flag)
+            except concurrent.futures.TimeoutError:
+                timed_out = True
+                timeout_count += 1
+                err = f"TimeoutError: exceeded {timeout_s:.1f}s"
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            durations.append(elapsed_ms)
+            f_count = triage_cnt + plugin_cnt
+            cat_ok = pred_cat == true_cat
+            is_top3 = true_cat in top3_cats[:3]
+            if cat_ok:
+                cls_ok += 1
+            if is_top3:
+                top3_ok += 1
+            if flag_hit:
+                flags_ok += 1
+            if f_count > 0:
+                with_findings += 1
+            fp_flags_total += fp_flags
+
+            bucket = by_cat.setdefault(true_cat, {"total": 0, "classified": 0, "flags": 0, "findings": 0})
+            bucket["total"] += 1
+            if cat_ok:
+                bucket["classified"] += 1
+            if flag_hit:
+                bucket["flags"] += 1
+            if f_count > 0:
+                bucket["findings"] += 1
+
+            cm_row = confusion.setdefault(true_cat, {})
+            cm_row[pred_cat] = cm_row.get(pred_cat, 0) + 1
+
+            entries.append(
+                BenchmarkEntryResult(
+                    challenge_id=cid,
+                    true_category=true_cat,
+                    predicted_category=pred_cat,
+                    category_correct=cat_ok,
+                    flag_matched=flag_hit,
+                    findings_count=f_count,
+                    duration_ms=round(elapsed_ms, 2),
+                    files_analyzed=len(chal_files),
+                    error=err,
+                    top3_categories=top3_cats[:3],
+                    top3_correct=is_top3,
+                    triage_findings_count=triage_cnt,
+                    plugin_findings_count=plugin_cnt,
+                    false_positive_flags=fp_flags,
+                    timed_out=timed_out,
+                    matched_flag=matched_flag,
+                )
+            )
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    total = len(entries)
+    sorted_d = sorted(durations)
+    median_ms = round(statistics.median(sorted_d), 2) if sorted_d else 0.0
+    p95_idx = min(len(sorted_d) - 1, int(0.95 * len(sorted_d))) if sorted_d else 0
+    p95_ms = round(sorted_d[p95_idx], 2) if sorted_d else 0.0
+    per_cat = _compute_prf1(confusion, entries)
 
     return BenchmarkSummary(
         dataset_root=str(bench_root),
         split=split,
-        total_challenges=len(entries),
+        total_challenges=total,
         classification_correct=cls_ok,
         flags_recovered=flags_ok,
         with_findings=with_findings,
         by_category=by_cat,
         entries=entries,
+        top3_correct_count=top3_ok,
+        top3_accuracy=round(top3_ok / total, 4) if total else 0.0,
+        classification_accuracy=round(cls_ok / total, 4) if total else 0.0,
+        exact_flag_recovery_rate=round(flags_ok / total, 4) if total else 0.0,
+        solver_success_rate=round(flags_ok / total, 4) if total else 0.0,
+        false_positive_flags_total=fp_flags_total,
+        timeout_count=timeout_count,
+        timeout_rate=round(timeout_count / total, 4) if total else 0.0,
+        median_solve_ms=median_ms,
+        p95_solve_ms=p95_ms,
+        confusion_matrix=confusion,
+        per_category_metrics=per_cat,
+        contamination_report=contamination,
+        evaluated_at_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        git_commit=_current_git_commit(),
     )

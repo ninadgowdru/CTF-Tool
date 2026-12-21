@@ -96,6 +96,7 @@ def execute_pipeline(
     cls_res = classify_challenge(ctx.text, ctx.artifacts, ctx.url)
     classification = {
         "primary_category": cls_res.primary_category,
+        "top_categories": cls_res.top_categories,
         "scores": cls_res.scores,
         "signals": cls_res.signals,
     }

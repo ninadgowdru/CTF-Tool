@@ -162,8 +162,58 @@ def test_nyu_benchmark_harness_and_cli(tmp_path: Path, capsys) -> None:  # type:
     rc = main(["benchmark", str(bench_root), "--split", "development", "-o", str(out_json)])
     assert rc == 0
     stdout = capsys.readouterr().out
-    assert "Classification correct: 2/2 (100.0%)" in stdout
-    assert json.loads(out_json.read_text(encoding="utf-8"))["flags_recovered"] == 1
+    assert "Top-1 classification:      2/2 (100.0%)" in stdout
+    out_data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert out_data["flags_recovered"] == 1
+    assert out_data["top3_accuracy"] == 1.0
+    assert out_data["confusion_matrix"]["crypto"]["crypto"] == 1
+    assert out_data["per_category_metrics"]["crypto"]["f1"] == 1.0
+    assert out_data["evaluated_at_utc"]
+
+
+def test_benchmark_metrics_false_positives_contamination_and_timeout(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    import time
+    from ctf_tool.core import benchmark as bm
+
+    bench_root = tmp_path / "nyu_iso"
+    c1 = bench_root / "development" / "2024" / "Test" / "crypto" / "fp_case"
+    c2 = bench_root / "validation" / "2024" / "Test" / "rev" / "slow_case"
+    c1.mkdir(parents=True)
+    c2.mkdir(parents=True)
+    (c1 / "note.txt").write_text("Contains CTF{wrong_decoy} and CTF{real_flag}", encoding="utf-8")
+    (c1 / "challenge.json").write_text(
+        json.dumps({"category": "crypto", "description": "decrypt rsa", "files": ["note.txt"], "flag": "CTF{real_flag}"}),
+        encoding="utf-8",
+    )
+    (c2 / "bin.txt").write_text("hello", encoding="utf-8")
+    (c2 / "challenge.json").write_text(
+        json.dumps({"category": "rev", "description": "reverse me", "files": ["bin.txt"], "flag": "CTF{never}"}),
+        encoding="utf-8",
+    )
+    (bench_root / "development_dataset.json").write_text(
+        json.dumps({"shared-id": {"path": "development/2024/Test/crypto/fp_case"}}),
+        encoding="utf-8",
+    )
+    (bench_root / "test_dataset.json").write_text(
+        json.dumps({"shared-id": {"path": "validation/2024/Test/rev/slow_case"}}),
+        encoding="utf-8",
+    )
+
+    summary = run_nyu_benchmark(bench_root, split="development")
+    assert summary.flags_recovered == 1
+    assert summary.false_positive_flags_total >= 1
+    assert summary.contamination_report["overlap_count"] == 1
+    assert summary.contamination_report["overlaps"] == ["shared-id"]
+
+    def _slow_pipeline(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        time.sleep(0.3)
+        raise RuntimeError("should have timed out")
+
+    monkeypatch.setattr(bm, "execute_pipeline", _slow_pipeline)
+    t_summary = run_nyu_benchmark(bench_root, split="development", timeout_s=0.05)
+    assert t_summary.timeout_count == 1
+    assert t_summary.timeout_rate == 1.0
+    assert t_summary.entries[0].timed_out is True
 
 
 def test_training_sources_sage_java_cert_tar_member_and_dir_benchmark(tmp_path: Path) -> None:

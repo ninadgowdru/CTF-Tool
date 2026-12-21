@@ -68,11 +68,12 @@ _KEYWORD_WEIGHTS: dict[str, tuple[tuple[str, float], ...]] = {
 
 @dataclass(slots=True)
 class ClassificationResult:
-    """Predicted CTF category, scores, and rationale signals."""
+    """Predicted CTF category, scores, top-K candidates, and rationale signals."""
 
     primary_category: str
     scores: dict[str, float] = field(default_factory=dict)
     signals: list[str] = field(default_factory=list)
+    top_categories: list[str] = field(default_factory=list)
 
 
 def classify_challenge(
@@ -225,8 +226,20 @@ def classify_challenge(
 
     ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
     primary = ranked[0][0] if ranked and ranked[0][1] > 0 else "misc"
+    top_cats = [primary]
+    for cat, val in ranked:
+        if cat not in top_cats and val > 0:
+            top_cats.append(cat)
+        if len(top_cats) >= 3:
+            break
+    for fallback in ("misc", "forensics", "crypto", "rev"):
+        if len(top_cats) >= 3:
+            break
+        if fallback not in top_cats:
+            top_cats.append(fallback)
     return ClassificationResult(
         primary_category=primary,
         scores={k: round(v, 2) for k, v in ranked if v > 0},
         signals=signals[:15],
+        top_categories=top_cats,
     )
