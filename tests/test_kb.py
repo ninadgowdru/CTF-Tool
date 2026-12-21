@@ -68,3 +68,35 @@ def test_cli_kb_commands(tmp_path: Path, capsys) -> None:  # type: ignore[no-unt
     assert main(["kb", "stats", "--kb-path", str(db)]) == 0
     stats = json.loads(capsys.readouterr().out)
     assert stats["indexed_writeups"] == 1
+
+
+def test_structured_kb_schema_solver_script_license_and_leakage_guard(tmp_path: Path) -> None:
+    repo = tmp_path / "structured_wu"
+    chal = repo / "crypto" / "heldout_rsa"
+    chal.mkdir(parents=True)
+    (repo / "LICENSE").write_text("MIT License\nCopyright 2026 Test\n", encoding="utf-8")
+    (chal / "chal.py").write_text("print('hi')", encoding="utf-8")
+    (chal / "README.md").write_text(
+        "# Heldout RSA Challenge\n\nUsed Wiener attack. Flag is CTF{secret_heldout_flag}.\n\n"
+        "```python\nimport sympy\nprint('solve')\n```\n",
+        encoding="utf-8",
+    )
+
+    db = tmp_path / "struct.db"
+    kb = WriteupKB(db)
+    assert kb.ingest_directory(repo, source_attribution="TestAuthor") == 1
+
+    hits = kb.search("Wiener", redact_flags=True)
+    wu = [h for h in hits if h["source"] != "curated-playbook"]
+    assert len(wu) == 1
+    assert wu[0]["technique"] == "rsa"
+    assert wu[0]["license_info"] == "MIT"
+    assert wu[0]["verification_status"] == "verified"
+    assert wu[0]["has_solver_script"] is True
+    assert "sympy" in wu[0]["dependencies"]
+    assert "chal.py" in wu[0]["artifacts"]
+    assert "secret_heldout_flag" not in wu[0]["snippet"]
+
+    # Leakage guard excludes held-out challenge ID during benchmark evaluation
+    filtered = kb.search("Wiener", exclude_challenge_ids={"heldout_rsa"})
+    assert all(h["source"] == "curated-playbook" for h in filtered)

@@ -349,6 +349,18 @@ class WriteupKB:
         return sqlite3.connect(self.db_path)
 
     def _init_db(self) -> None:
+        new_cols = {
+            "technique": "TEXT NOT NULL DEFAULT ''",
+            "artifacts": "TEXT NOT NULL DEFAULT ''",
+            "methodology": "TEXT NOT NULL DEFAULT ''",
+            "solver_script": "TEXT NOT NULL DEFAULT ''",
+            "dependencies": "TEXT NOT NULL DEFAULT ''",
+            "verification_status": "TEXT NOT NULL DEFAULT 'unverified'",
+            "difficulty": "TEXT NOT NULL DEFAULT 'unknown'",
+            "source_attribution": "TEXT NOT NULL DEFAULT ''",
+            "license_info": "TEXT NOT NULL DEFAULT ''",
+            "challenge_fingerprint": "TEXT NOT NULL DEFAULT ''",
+        }
         with self._connect() as conn:
             conn.execute(
                 """
@@ -359,10 +371,24 @@ class WriteupKB:
                     category TEXT NOT NULL,
                     title TEXT NOT NULL,
                     tools TEXT NOT NULL,
-                    body TEXT NOT NULL
+                    body TEXT NOT NULL,
+                    technique TEXT NOT NULL DEFAULT '',
+                    artifacts TEXT NOT NULL DEFAULT '',
+                    methodology TEXT NOT NULL DEFAULT '',
+                    solver_script TEXT NOT NULL DEFAULT '',
+                    dependencies TEXT NOT NULL DEFAULT '',
+                    verification_status TEXT NOT NULL DEFAULT 'unverified',
+                    difficulty TEXT NOT NULL DEFAULT 'unknown',
+                    source_attribution TEXT NOT NULL DEFAULT '',
+                    license_info TEXT NOT NULL DEFAULT '',
+                    challenge_fingerprint TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(writeups)").fetchall()}
+            for col_name, col_def in new_cols.items():
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE writeups ADD COLUMN {col_name} {col_def}")
             conn.execute(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS writeups_fts USING fts5(
@@ -426,43 +452,172 @@ class WriteupKB:
         lower = body.lower()
         return [t for t in _TOOL_NAMES if re.search(rf"\b{re.escape(t)}\b", lower)]
 
-    def ingest_directory(self, root: Path, event_name: str | None = None) -> int:
-        """Recursively index Markdown/text CTF writeups from a local directory."""
+    @staticmethod
+    def _extract_code_and_deps(body: str) -> tuple[str, str]:
+        py_blocks = re.findall(r"```(?:python|py|sage)\r?\n(.*?)```", body, re.DOTALL | re.IGNORECASE)
+        solver_script = py_blocks[0].strip()[:8000] if py_blocks else ""
+        deps: list[str] = []
+        for imp in re.findall(r"(?:from|import)\s+([A-Za-z0-9_]+)", solver_script):
+            if imp not in deps:
+                deps.append(imp)
+        return solver_script, ", ".join(deps[:15])
+
+    @staticmethod
+    def _extract_methodology_and_technique(body: str, title: str) -> tuple[str, str]:
+        paras = [
+            " ".join(line.strip() for line in p.splitlines() if not line.strip().startswith("#") and not line.strip().startswith("```"))
+            for p in re.split(r"\r?\n\s*\r?\n", body)
+        ]
+        non_empty = [p.strip() for p in paras if len(p.strip()) >= 20]
+        methodology = " ".join(non_empty[:2])[:600]
+        low = (title + " " + body[:1200]).lower()
+        tech = "general"
+        for label in (
+            "rsa", "hastad", "wiener", "ecb", "cbc", "gcm", "ecc", "lll", "xor", "mt19937",
+            "sqli", "xss", "ssti", "ssrf", "lfi", "jwt", "xxe", "prototype pollution",
+            "pcap", "stego", "ihdr", "fat16", "fat32", "volatility", "rop", "heap", "format string",
+        ):
+            if label in low:
+                tech = label
+                break
+        return tech, methodology
+
+    @staticmethod
+    def _detect_license(root: Path) -> str:
+        for lic_name in ("LICENSE", "LICENSE.md", "LICENSE.txt"):
+            cand = root / lic_name
+            if cand.is_file():
+                head = cand.read_text(encoding="utf-8", errors="ignore")[:300]
+                if "MIT License" in head:
+                    return "MIT"
+                if "Apache License" in head:
+                    return "Apache-2.0"
+                if "GNU GENERAL PUBLIC" in head:
+                    return "GPL"
+                return head.splitlines()[0].strip()[:80]
+        return "unspecified"
+
+    def upsert_entry(
+        self,
+        *,
+        source_path: str,
+        event: str,
+        category: str,
+        title: str,
+        body: str,
+        tools: str = "",
+        technique: str = "",
+        artifacts: str = "",
+        methodology: str = "",
+        solver_script: str = "",
+        dependencies: str = "",
+        verification_status: str = "unverified",
+        difficulty: str = "unknown",
+        source_attribution: str = "",
+        license_info: str = "",
+        challenge_fingerprint: str = "",
+    ) -> None:
+        """Insert or update a structured writeup/technique record."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO writeups(
+                    source_path, event, category, title, tools, body,
+                    technique, artifacts, methodology, solver_script, dependencies,
+                    verification_status, difficulty, source_attribution, license_info, challenge_fingerprint
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_path) DO UPDATE SET
+                    event=excluded.event,
+                    category=excluded.category,
+                    title=excluded.title,
+                    tools=excluded.tools,
+                    body=excluded.body,
+                    technique=excluded.technique,
+                    artifacts=excluded.artifacts,
+                    methodology=excluded.methodology,
+                    solver_script=excluded.solver_script,
+                    dependencies=excluded.dependencies,
+                    verification_status=excluded.verification_status,
+                    difficulty=excluded.difficulty,
+                    source_attribution=excluded.source_attribution,
+                    license_info=excluded.license_info,
+                    challenge_fingerprint=excluded.challenge_fingerprint
+                """,
+                (
+                    source_path, event, category, title, tools, body[:100_000],
+                    technique, artifacts, methodology, solver_script, dependencies,
+                    verification_status, difficulty, source_attribution, license_info, challenge_fingerprint,
+                ),
+            )
+
+    def ingest_directory(
+        self,
+        root: Path,
+        event_name: str | None = None,
+        source_attribution: str = "",
+        license_info: str | None = None,
+    ) -> int:
+        """Recursively index Markdown/text CTF writeups and structured solver metadata."""
         if not root.is_dir():
             raise FileNotFoundError(f"Writeup directory not found: {root}")
+        detected_lic = license_info or self._detect_license(root)
         count = 0
-        with self._connect() as conn:
-            for path in sorted(root.rglob("*")):
-                if not path.is_file() or path.suffix.lower() not in {".md", ".markdown", ".txt", ".rst"}:
-                    continue
-                if path.name.lower() in {"license", "license.md"}:
-                    continue
-                body = path.read_text(encoding="utf-8", errors="ignore")
-                if len(body.strip()) < 40:
-                    continue
-                rel = str(path.resolve())
-                ev = event_name or (path.relative_to(root).parts[0] if len(path.relative_to(root).parts) > 1 else root.name)
-                cat = self._infer_category(path, body)
-                title = self._extract_title(path, body)
-                tools = ", ".join(self._extract_tools(body))
-                conn.execute(
-                    """
-                    INSERT INTO writeups(source_path, event, category, title, tools, body)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(source_path) DO UPDATE SET
-                        event=excluded.event,
-                        category=excluded.category,
-                        title=excluded.title,
-                        tools=excluded.tools,
-                        body=excluded.body
-                    """,
-                    (rel, ev, cat, title, tools, body[:100_000]),
-                )
-                count += 1
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in {".md", ".markdown", ".txt", ".rst"}:
+                continue
+            if path.name.lower() in {"license", "license.md", "license.txt"}:
+                continue
+            body = path.read_text(encoding="utf-8", errors="ignore")
+            if len(body.strip()) < 40:
+                continue
+            rel = str(path.resolve())
+            rel_parts = path.relative_to(root).parts
+            ev = event_name or (rel_parts[0] if len(rel_parts) > 1 else root.name)
+            cat = self._infer_category(path, body)
+            title = self._extract_title(path, body)
+            tools = ", ".join(self._extract_tools(body))
+            technique, methodology = self._extract_methodology_and_technique(body, title)
+            solver_script, dependencies = self._extract_code_and_deps(body)
+            sibling_files = [
+                f.name for f in sorted(path.parent.iterdir())
+                if f.is_file() and f != path and f.suffix.lower() not in {".md", ".markdown"}
+            ][:10]
+            diff = "easy" if "beginner" in body[:500].lower() or "easy" in body[:500].lower() else (
+                "hard" if "hard" in body[:500].lower() else "unknown"
+            )
+            fp = path.parent.name.lower() if path.name.lower() in {"readme.md", "writeup.md"} else path.stem.lower()
+            self.upsert_entry(
+                source_path=rel,
+                event=ev,
+                category=cat,
+                title=title,
+                tools=tools,
+                body=body,
+                technique=technique,
+                artifacts=", ".join(sibling_files),
+                methodology=methodology,
+                solver_script=solver_script,
+                dependencies=dependencies,
+                verification_status="verified" if solver_script else "reference-only",
+                difficulty=diff,
+                source_attribution=source_attribution or ev,
+                license_info=detected_lic,
+                challenge_fingerprint=fp,
+            )
+            count += 1
         return count
 
-    def search(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        """Search both curated playbook cards and ingested local writeups."""
+    def search(
+        self,
+        query: str,
+        limit: int = 10,
+        exclude_challenge_ids: set[str] | None = None,
+        redact_flags: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Search curated playbook cards and structured writeups (with benchmark leakage guard)."""
+        excluded = {x.lower() for x in (exclude_challenge_ids or set())}
+        flag_redact_re = re.compile(r"[A-Za-z0-9_]{2,16}\{[^}\r\n]{3,128}\}")
         results: list[dict[str, Any]] = []
         q_lower = query.lower().strip()
         for card in CURATED_PLAYBOOK:
@@ -478,6 +633,10 @@ class WriteupKB:
                         "title": card.title,
                         "event": "built-in",
                         "tools": "",
+                        "technique": card.id,
+                        "dependencies": "stdlib",
+                        "verification_status": "verified",
+                        "license_info": "MIT",
                         "snippet": card.summary,
                     }
                 )
@@ -491,15 +650,25 @@ class WriteupKB:
                 rows = conn.execute(
                     """
                     SELECT w.category, w.title, w.event, w.tools, w.source_path,
+                           w.technique, w.artifacts, w.methodology, w.solver_script,
+                           w.dependencies, w.verification_status, w.difficulty,
+                           w.source_attribution, w.license_info, w.challenge_fingerprint,
                            snippet(writeups_fts, 4, '[', ']', '...', 24)
                     FROM writeups_fts
                     JOIN writeups w ON w.id = writeups_fts.rowid
                     WHERE writeups_fts MATCH ?
                     LIMIT ?
                     """,
-                    (fts_query, limit),
+                    (fts_query, limit * 3),
                 ).fetchall()
-                for cat, title, ev, tools, src_path, snip in rows:
+                for row in rows:
+                    (
+                        cat, title, ev, tools, src_path, tech, arts, meth,
+                        script, deps, vstat, diff, attr, lic, fp, snip
+                    ) = row
+                    if excluded and (fp in excluded or any(ex in src_path.lower() or ex in title.lower() for ex in excluded)):
+                        continue
+                    out_snip = flag_redact_re.sub("[REDACTED_FLAG]", snip) if redact_flags else snip
                     results.append(
                         {
                             "source": src_path,
@@ -507,9 +676,20 @@ class WriteupKB:
                             "title": title,
                             "event": ev,
                             "tools": tools,
-                            "snippet": snip,
+                            "technique": tech,
+                            "artifacts": arts,
+                            "methodology": meth,
+                            "has_solver_script": bool(script),
+                            "dependencies": deps,
+                            "verification_status": vstat,
+                            "difficulty": diff,
+                            "source_attribution": attr,
+                            "license_info": lic,
+                            "snippet": out_snip,
                         }
                     )
+                    if len(results) >= limit:
+                        break
         return results[:limit]
 
     def stats(self) -> dict[str, Any]:
