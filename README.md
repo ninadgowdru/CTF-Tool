@@ -3,6 +3,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-brightgreen)
 ![Plugins](https://img.shields.io/badge/plugins-7%20built--in%20%2B%20custom-orange)
+![License: MIT](https://img.shields.io/badge/license-MIT-yellow)
 
 A fast, modular, zero-dependency Python 3.11+ CLI framework for Jeopardy-style CTF **triage, decoding, forensics extraction, OSINT pivoting, static binary/source auditing, and post-CTF writeup indexing**.
 
@@ -204,3 +205,9 @@ uv run --with pytest pytest -v
 ## Scope & Responsible Use
 
 `ctf-tool` is designed for **CTF competitions, defensive binary/code auditing, forensics triage, and security education**. Network lookups are disabled by default unless `--allow-network` is explicitly passed, and the `web` and `pwn` plugins perform passive inspection and defensive static auditing rather than generating offensive exploit payloads or running active attacks.
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
