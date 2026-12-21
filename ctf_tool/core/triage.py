@@ -35,11 +35,14 @@ _MAGIC_SIGNATURES: list[tuple[bytes, str]] = [
     (b"\xa1\xb2\xc3\xd4", "PCAP capture (big-endian)"),
     (b"\x0a\x0d\x0d\x0a", "PCAPNG capture"),
     (b"SQLite format 3\x00", "SQLite 3 database"),
-    (b"\xca\xfe\xba\xbe", "Java .class / Mach-O universal"),
+    (b"dex\n03", "Android DEX bytecode"),
+    (b"\xfe\xed\xfa\xce", "Mach-O 32-bit binary"),
+    (b"\xce\xfa\xed\xfe", "Mach-O 32-bit binary"),
+    (b"\xfe\xed\xfa\xcf", "Mach-O 64-bit binary"),
+    (b"\xcf\xfa\xed\xfe", "Mach-O 64-bit binary"),
     (b"\x00asm", "WebAssembly (.wasm)"),
     (b"II*\x00", "TIFF image (little-endian)"),
     (b"MM\x00*", "TIFF image (big-endian)"),
-    (b"RIFF", "RIFF container (WAV/AVI/WebP)"),
     (b"ID3", "MP3 audio (ID3)"),
     (b"fLaC", "FLAC audio"),
     (b"OggS", "OGG container"),
@@ -73,16 +76,23 @@ def detect_magic(data: bytes, path: Path | None = None) -> str:
     """Identify file format via header magic bytes or text heuristic."""
     if not data:
         return "Empty file"
+    if data[:4] == b"RIFF" and len(data) >= 12:
+        if data[8:12] == b"WAVE":
+            return "WAV audio (RIFF)"
+        if data[8:12] == b"WEBP":
+            return "WebP image (RIFF)"
+        return "RIFF container"
+    if data[:4] == b"\xca\xfe\xba\xbe" and len(data) >= 8:
+        nfat_or_minor = int.from_bytes(data[4:8], "big")
+        return "Mach-O universal binary" if 1 <= nfat_or_minor <= 20 else "Java .class bytecode"
     for sig, label in _MAGIC_SIGNATURES:
         if data.startswith(sig):
             return label
     if len(data) > 262 and data[257:262] == b"ustar":
         return "TAR archive"
-    if data[:4] == b"RIFF" and len(data) >= 12 and data[8:12] == b"WAVE":
-        return "WAV audio (RIFF)"
-    if data[:4] == b"RIFF" and len(data) >= 12 and data[8:12] == b"WEBP":
-        return "WebP image (RIFF)"
-    if len(data) >= 16 and data[2:4] == b"\x0d\x0a" and (path and path.suffix.lower() == ".pyc"):
+    if len(data) >= 16 and data[2:4] == b"\x0d\x0a" and (
+        (path and path.suffix.lower() == ".pyc") or (3390 <= int.from_bytes(data[:2], "little") <= 3700)
+    ):
         return "Python bytecode (.pyc)"
     sample = data[:4096]
     printable = sum(1 for b in sample if 32 <= b <= 126 or b in (9, 10, 13))

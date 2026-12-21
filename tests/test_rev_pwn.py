@@ -2,14 +2,28 @@
 
 from __future__ import annotations
 
+import importlib.util
+import marshal
 import struct
+import zipfile
 from pathlib import Path
 
 from ctf_tool.core.flag import FlagMatcher
 from ctf_tool.core.models import ChallengeContext
 from ctf_tool.core.triage import triage_file
 from ctf_tool.plugins.pwn import PwnPlugin, check_elf_mitigations
-from ctf_tool.plugins.rev import RevPlugin, parse_elf_metadata
+from ctf_tool.plugins.rev import (
+    RevPlugin,
+    extract_byte_arrays,
+    extract_stack_strings,
+    inspect_dex,
+    inspect_dotnet_metadata,
+    inspect_java_class,
+    inspect_pyc,
+    inspect_wasm,
+    parse_elf_metadata,
+    parse_macho_metadata,
+)
 
 
 def _build_synthetic_elf64(tmp_path: Path) -> Path:
@@ -98,3 +112,88 @@ def test_rev_and_pwn_on_elf64(tmp_path: Path) -> None:
     pwn_res = PwnPlugin().run(ctx)
     assert rev_res.ran and rev_res.findings
     assert pwn_res.ran and len(pwn_res.findings) == 2
+
+
+def test_rev_pyc_java_wasm_dex_apk_and_dotnet(tmp_path: Path) -> None:
+    matcher = FlagMatcher(prefix="CTF")
+
+    # 1. Python .pyc with direct string constant & XORed bytes constant
+    code = compile("s = 'CTF{pyc_direct}'; x = bytes([b ^ 0x33 for b in b'pqv\\x08klx\\x7f'])", "<chall>", "exec")
+    # Also test XORed byte const directly
+    xor_const = bytes(b ^ 0x2A for b in b"CTF{pyc_xor_ok}")
+    code2 = compile(f"secret = {xor_const!r}", "<chall2>", "exec")
+    magic_hdr = importlib.util.MAGIC_NUMBER + b"\x00" * 12
+    pyc1 = tmp_path / "c1.pyc"
+    pyc1.write_bytes(magic_hdr + marshal.dumps(code))
+    pyc2 = tmp_path / "c2.pyc"
+    pyc2.write_bytes(magic_hdr + marshal.dumps(code2))
+    assert any(f.flag_candidate == "CTF{pyc_direct}" for f in inspect_pyc(pyc1.read_bytes(), matcher, "c1.pyc"))
+    assert any(f.flag_candidate == "CTF{pyc_xor_ok}" for f in inspect_pyc(pyc2.read_bytes(), matcher, "c2.pyc", prefix="CTF"))
+
+    # 2. Java .class constant pool
+    flag_utf8 = b"CTF{java_cp_win}"
+    cp = b"\x01" + struct.pack(">H", len(flag_utf8)) + flag_utf8
+    cls_bytes = b"\xca\xfe\xba\xbe\x00\x00\x00\x3d" + struct.pack(">H", 2) + cp
+    assert any(f.flag_candidate == "CTF{java_cp_win}" for f in inspect_java_class(cls_bytes, matcher, "Main.class"))
+
+    # 3. WebAssembly .wasm with Export + XORed Data segment
+    exp_name = b"check_flag"
+    exp_sec_body = bytes([1, len(exp_name)]) + exp_name + b"\x00\x00"
+    data_payload = bytes(b ^ 0x55 for b in b"CTF{wasm_xor_ok}")
+    wasm = (
+        b"\x00asm\x01\x00\x00\x00"
+        + bytes([7, len(exp_sec_body)]) + exp_sec_body
+        + bytes([11, len(data_payload)]) + data_payload
+    )
+    wasm_hits = inspect_wasm(wasm, matcher, "chall.wasm", prefix="CTF")
+    assert any(f.flag_candidate == "CTF{wasm_xor_ok}" for f in wasm_hits)
+
+    # 4. Android DEX + APK ZIP
+    dex_str = b"CTF{android_dex_ok}"
+    # Header (112 bytes), string_ids at 112 (1 entry -> offset 116), data at 116 (uleb128 len + str + \x00)
+    dex = bytearray(b"dex\n035\x00" + b"\x00" * 104)
+    struct.pack_into("<II", dex, 56, 1, 112)
+    dex += struct.pack("<I", 116)
+    dex += bytes([len(dex_str)]) + dex_str + b"\x00"
+    assert any(f.flag_candidate == "CTF{android_dex_ok}" for f in inspect_dex(bytes(dex), matcher, "classes.dex"))
+
+    apk_p = tmp_path / "app.apk"
+    with zipfile.ZipFile(apk_p, "w") as zf:
+        zf.writestr("AndroidManifest.xml", "<manifest/>")
+        zf.writestr("classes.dex", bytes(dex))
+        zf.writestr("lib/arm64-v8a/libcheck.so", b"\x7fELF")
+    art, _ = triage_file(apk_p, matcher)
+    apk_res = RevPlugin().run(ChallengeContext(files=[apk_p], artifacts=[art], flag_prefix="CTF"))
+    assert any(f.flag_candidate == "CTF{android_dex_ok}" for f in apk_res.findings)
+
+    # 5. .NET BSJB #US UTF-16LE user string
+    u16 = "CTF{dotnet_us_win}".encode("utf-16-le") + b"\x00"
+    us_blob = b"\x00" + bytes([len(u16)]) + u16
+    # BSJB header: sig(4)+ver(4)+res(4)+verlen(4)+verstr(4)+flags(2)+streams(2)+stream_hdr(off(4)+sz(4)+"#US\x00")
+    ver_str = b"v4.0"
+    stream_hdr = struct.pack("<HH", 0, 1) + struct.pack("<II", 40, len(us_blob)) + b"#US\x00"
+    bsjb = b"BSJB\x01\x00\x01\x00\x00\x00\x00\x00" + struct.pack("<I", len(ver_str)) + ver_str + stream_hdr
+    bsjb += b"\x00" * (40 - len(bsjb)) + us_blob
+    assert any(f.flag_candidate == "CTF{dotnet_us_win}" for f in inspect_dotnet_metadata(bsjb, matcher, "app.exe"))
+
+
+def test_rev_macho_stack_strings_and_byte_arrays(tmp_path: Path) -> None:
+    matcher = FlagMatcher(prefix="CTF")
+
+    # 1. Mach-O 64-bit header + LC_SEGMENT_64
+    sect = b"__cstring".ljust(16, b"\x00") + b"__TEXT".ljust(16, b"\x00") + struct.pack("<QQI", 0, 10, 0) + b"\x00" * 60
+    seg_cmd = struct.pack("<II", 0x19, 72 + 80) + b"\x00" * 56 + struct.pack("<I", 1) + b"\x00" * 4 + sect[:80]
+    macho = struct.pack("<IIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, len(seg_cmd), 0) + b"\x00" * 4 + seg_cmd
+    m_meta = parse_macho_metadata(macho)
+    assert m_meta is not None and m_meta["format"] == "Mach-O64" and "__TEXT.__cstring" in m_meta["sections"]  # type: ignore[operator]
+
+    # 2. x86/x64 stack-string immediate moves: mov byte [rbp-disp], ch
+    flag = b"CTF{stack_str}"
+    code_bytes = b"".join(b"\xc6\x45" + bytes([(0xF0 - i) & 0xFF, ch]) for i, ch in enumerate(flag))
+    ss_hits = extract_stack_strings(code_bytes, matcher, "vuln.text")
+    assert any(f.flag_candidate == "CTF{stack_str}" for f in ss_hits)
+
+    # 3. Hex byte-array literal (XORed with 0x42)
+    arr = ", ".join(hex(b ^ 0x42) for b in b"CTF{arr_xor_win}")
+    ba_hits = extract_byte_arrays(f"unsigned char enc[] = {{{arr}}};", matcher, "chall.c")
+    assert any(f.flag_candidate == "CTF{arr_xor_win}" for f in ba_hits)
