@@ -15,6 +15,7 @@ from ctf_tool.core.triage import triage_file
 from ctf_tool.plugins.pwn import (
     PwnPlugin,
     audit_c_source,
+    audit_sandbox_config,
     check_elf_mitigations,
     check_pe_mitigations,
 )
@@ -347,3 +348,96 @@ def test_pwn_elf_cet_fortify_rpath_pe_and_c_audit(tmp_path: Path) -> None:
     art, _ = triage_file(c_file, FlagMatcher())
     res = PwnPlugin().run(ChallengeContext(files=[c_file], artifacts=[art]))
     assert len(res.findings) >= 3
+
+
+def test_pwn_rwx_symtab_glibc_c_bounds_and_dockerfile(tmp_path: Path) -> None:
+    # 1. ELF64 with RWX PT_LOAD, .symtab (win@0x401156), .comment (GCC), .dynstr (GLIBC_2.34), .init_array
+    shstrtab = b"\x00.shstrtab\x00.dynstr\x00.symtab\x00.strtab\x00.comment\x00.init_array\x00"
+    dynstr = b"\x00GLIBC_2.2.5\x00GLIBC_2.34\x00"
+    strtab = b"\x00main\x00win\x00"
+    comment = b"GCC: (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0\x00"
+    init_arr = struct.pack("<Q", 0x401100)
+    # 2 ELF64 symtab entries: NULL + win (st_name=6, STT_FUNC=0x12, shndx=1, addr=0x401156, size=32)
+    symtab = struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0) + struct.pack("<IBBHQQ", 6, 0x12, 0, 1, 0x401156, 32)
+
+    ph_off = 64
+    ph_num = 1
+    shstr_off = ph_off + 56 * ph_num
+    dynstr_off = shstr_off + len(shstrtab)
+    strtab_off = dynstr_off + len(dynstr)
+    symtab_off = strtab_off + len(strtab)
+    comment_off = symtab_off + len(symtab)
+    init_off = comment_off + len(comment)
+    sh_off = init_off + len(init_arr)
+
+    ehdr = (
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+        + struct.pack("<HHIQQQIHHHHHH", 2, 0x3E, 1, 0x401000, ph_off, sh_off, 0, 64, 56, ph_num, 64, 7, 1)
+    )
+    # PT_LOAD (type=1) with PF_R|PF_W|PF_X (7)
+    ph_rwx = struct.pack("<IIQQQQQQ", 1, 7, 0, 0x400000, 0x400000, 0x1000, 0x1000, 0x1000)
+
+    def sh64(name_idx: int, stype: int, off: int, sz: int, link: int = 0) -> bytes:
+        return struct.pack("<IIQQQQIIQQ", name_idx, stype, 0, 0, off, sz, link, 0, 1, 0)
+
+    blob = (
+        ehdr + ph_rwx
+        + shstrtab + dynstr + strtab + symtab + comment + init_arr
+        + sh64(0, 0, 0, 0)
+        + sh64(shstrtab.index(b".shstrtab"), 3, shstr_off, len(shstrtab))
+        + sh64(shstrtab.index(b".dynstr"), 3, dynstr_off, len(dynstr))
+        + sh64(shstrtab.index(b".symtab"), 2, symtab_off, len(symtab), link=4)
+        + sh64(shstrtab.index(b".strtab"), 3, strtab_off, len(strtab))
+        + sh64(shstrtab.index(b".comment"), 1, comment_off, len(comment))
+        + sh64(shstrtab.index(b".init_array"), 14, init_off, len(init_arr))
+    )
+    elf_p = tmp_path / "rwx_bin"
+    elf_p.write_bytes(blob)
+    info = check_elf_mitigations(elf_p)
+    assert info is not None
+    assert info["rwx_segments"] == [0]
+    assert info["max_glibc"] == "2.34"
+    assert "GCC:" in info["compiler_comment"]
+    assert info["init_array_bytes"] == 8
+    assert any(fn["name"] == "win" and fn["addr"] == "0x401156" for fn in info["defined_functions"])
+
+    # 2. PE32+ with RWX section (.upx0)
+    pe = bytearray(b"MZ" + b"\x00" * 0x3A + struct.pack("<I", 0x80))
+    pe += b"\x00" * (0x80 - len(pe))
+    pe += b"PE\x00\x00" + struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 0xF0, 0)
+    opt = bytearray(0xF0)
+    struct.pack_into("<H", opt, 0, 0x20B)
+    sec_hdr = bytearray(40)
+    sec_hdr[:6] = b".upx0\x00"
+    struct.pack_into("<I", sec_hdr, 36, 0xE0000020)  # MEM_READ | MEM_WRITE | MEM_EXECUTE
+    pe += opt + sec_hdr + b"KERNEL32.dll\x00"
+    pe_p = tmp_path / "rwx.exe"
+    pe_p.write_bytes(bytes(pe))
+    pe_info = check_pe_mitigations(pe_p)
+    assert pe_info is not None
+    assert ".upx0" in pe_info["rwx_sections"]
+    assert "KERNEL32.dll" in pe_info["dll_refs"]
+
+    # 3. C bounds mismatch, dangling free(), atoi size, off-by-one, snprintf +=
+    c_src2 = (
+        "void f(char *s) {\n"
+        "  char name[32];\n"
+        "  read(0, name, 128);\n"
+        "  char *p = malloc(atoi(s));\n"
+        "  free(p);\n"
+        "  for (int i = 0; i <= 32; i++) {}\n"
+        "  int off = 0; off += snprintf(name, 32, \"%s\", s);\n"
+        "}\n"
+    )
+    c_hits = audit_c_source(c_src2, "bounds.c")
+    c_titles = {f.title for f in c_hits}
+    assert "Buffer size mismatch (name[32] vs read 128 bytes)" in c_titles
+    assert "Dangling pointer after free(p)" in c_titles
+    assert "Unchecked atoi()/strtol() passed as size argument" in c_titles
+    assert "Potential off-by-one loop condition (<= sizeof/count)" in c_titles
+    assert "snprintf() return value accumulated without clamping" in c_titles
+
+    # 4. Dockerfile sandbox audit
+    df = "FROM ubuntu:latest\nRUN apt-get update\n# --privileged seccomp=unconfined\n"
+    df_hits = audit_sandbox_config(df, "Dockerfile")
+    assert len(df_hits) == 3

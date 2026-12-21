@@ -1,4 +1,4 @@
-"""Pwn plugin: static ELF/PE binary hardening audit (NX/PIE/RELRO/Canary/FORTIFY/CET/RPATH/ASLR/CFG) and C/C++ source security linter."""
+"""Pwn plugin: ELF/PE hardening & internals audit, C/C++ static memory-safety linter, and sandbox config auditor."""
 
 from __future__ import annotations
 
@@ -11,11 +11,13 @@ from ctf_tool.core.models import ChallengeContext, Finding, PluginResult
 from ctf_tool.plugins.base import BasePlugin
 from ctf_tool.plugins.rev import parse_elf_metadata, parse_pe_metadata
 
+_PT_LOAD = 1
 _PT_DYNAMIC = 2
 _PT_INTERP = 3
 _PT_GNU_STACK = 0x6474E551
 _PT_GNU_RELRO = 0x6474E552
 _PF_X = 0x1
+_PF_W = 0x2
 
 _DT_NEEDED = 1
 _DT_RPATH = 15
@@ -26,6 +28,14 @@ _DT_FLAGS_1 = 0x6FFFFFFB
 _DF_BIND_NOW = 0x8
 _DF_1_NOW = 0x1
 _DF_1_PIE = 0x08000000
+
+_SHF_WRITE = 0x1
+_SHF_EXECINSTR = 0x4
+_SHT_SYMTAB = 2
+_SHT_DYNSYM = 11
+
+_PE_MEM_EXECUTE = 0x20000000
+_PE_MEM_WRITE = 0x80000000
 
 _FORTIFY_SYMBOLS = {
     "__printf_chk", "__fprintf_chk", "__sprintf_chk", "__snprintf_chk",
@@ -39,7 +49,7 @@ _API_CATEGORIES: dict[str, tuple[str, ...]] = {
     "exec_spawn": ("system", "popen", "execve", "execl", "execlp"),
     "format_api": ("printf", "fprintf", "vprintf", "syslog"),
     "heap_alloc": ("malloc", "calloc", "realloc", "free"),
-    "privilege_sandbox": ("setuid", "setreuid", "setgid", "prctl", "seccomp_init"),
+    "privilege_sandbox": ("setuid", "setreuid", "setgid", "prctl", "seccomp_init", "seccomp_rule_add", "seccomp_load"),
 }
 
 _C_SOURCE_RULES: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
@@ -80,12 +90,35 @@ _C_SOURCE_RULES: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
         "Validate multiplication bounds before `malloc(count * size)` (or use `calloc(count, size)`).",
     ),
     (
+        "Unchecked atoi()/strtol() passed as size argument",
+        re.compile(r"\b(?:read|memcpy|memmove|malloc|calloc|fgets)\s*\([^;]*\batoi\s*\("),
+        "medium",
+        "Check for negative or oversized values (use `strtoul` with `errno`/range bounds) before passing as length.",
+    ),
+    (
+        "Potential off-by-one loop condition (<= sizeof/count)",
+        re.compile(r"\bfor\s*\([^;]*;\s*[A-Za-z_]\w*\s*<=\s*(?:sizeof\s*\([^)]+\)|\d+)"),
+        "low",
+        "Verify `<` vs `<=` loop upper bound to prevent single-element out-of-bounds writes.",
+    ),
+    (
+        "snprintf() return value accumulated without clamping",
+        re.compile(r"\+=\s*snprintf\s*\("),
+        "low",
+        "`snprintf` returns the would-have-written length; clamp offset to remaining buffer capacity.",
+    ),
+    (
         "Stack allocation via alloca()",
         re.compile(r"\balloca\s*\("),
         "low",
         "Validate allocation bounds or use heap/fixed-size buffers to avoid stack exhaustion.",
     ),
 )
+
+_CHAR_BUF_DECL_RE = re.compile(r"\b(?:char|uint8_t|unsigned\s+char)\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]")
+_BUF_READ_CALL_RE = re.compile(r"\b(?:read\s*\([^,]+,\s*([A-Za-z_]\w*)\s*,\s*(\d+)|fgets\s*\(\s*([A-Za-z_]\w*)\s*,\s*(\d+))")
+_FREE_CALL_RE = re.compile(r"\bfree\s*\(\s*([A-Za-z_]\w*)\s*\)\s*;")
+_GLIBC_VER_RE = re.compile(rb"GLIBC_(\d+\.\d+(?:\.\d+)?)")
 
 
 def _read_dynstr_at(dynstr: bytes, offset: int) -> str:
@@ -117,7 +150,7 @@ def _parse_cet_features(data: bytes, sections: list[dict[str, object]]) -> dict[
                 break
             desc = blob[pos + name_aligned : pos + name_aligned + n_descsz]
             pos += name_aligned + desc_aligned
-            if n_type == 5 and len(desc) >= 12:  # NT_GNU_PROPERTY_TYPE_0
+            if n_type == 5 and len(desc) >= 12:
                 pr_type, pr_datasz = struct.unpack("<II", desc[:8])
                 if pr_type == 0xC0000002 and pr_datasz >= 4:
                     feat = struct.unpack("<I", desc[8:12])[0]
@@ -126,8 +159,57 @@ def _parse_cet_features(data: bytes, sections: list[dict[str, object]]) -> dict[
     return {"ibt": ibt, "shstk": shstk}
 
 
+def parse_elf_symbol_table(
+    data: bytes,
+    ei_class: int,
+    endian: str,
+    sections: list[dict[str, object]],
+) -> dict[str, list[dict[str, object]]]:
+    """Parse ELF .symtab and .dynsym function symbols with virtual addresses and sizes."""
+    funcs: list[dict[str, object]] = []
+    seen: set[str] = set()
+    ent_size = 16 if ei_class == 1 else 24
+
+    for sec in sections:
+        stype = int(sec.get("type", 0))
+        if stype not in (_SHT_SYMTAB, _SHT_DYNSYM):
+            continue
+        off = int(sec.get("offset", 0))
+        sz = int(sec.get("size", 0))
+        link = int(sec.get("link", 0))
+        if link < 0 or link >= len(sections) or off <= 0 or off + sz > len(data):
+            continue
+        str_sec = sections[link]
+        str_off = int(str_sec.get("offset", 0))
+        str_sz = int(str_sec.get("size", 0))
+        if str_off <= 0 or str_off + str_sz > len(data):
+            continue
+        strtab = data[str_off : str_off + min(str_sz, 524_288)]
+
+        for pos in range(off, off + min(sz, 524_288), ent_size):
+            if pos + ent_size > len(data):
+                break
+            if ei_class == 1:
+                st_name, st_value, st_size, st_info, _, st_shndx = struct.unpack(
+                    f"{endian}IIIBBH", data[pos : pos + 16]
+                )
+            else:
+                st_name, st_info, _, st_shndx, st_value, st_size = struct.unpack(
+                    f"{endian}IBBHQQ", data[pos : pos + 24]
+                )
+            stt_type = st_info & 0xF
+            if stt_type == 2 and st_name > 0:  # STT_FUNC
+                name = _read_dynstr_at(strtab, st_name)
+                if name and name not in seen and st_shndx != 0 and st_value != 0:
+                    seen.add(name)
+                    funcs.append({"name": name, "addr": f"0x{st_value:x}", "size": st_size})
+                    if len(funcs) >= 80:
+                        return {"functions": funcs}
+    return {"functions": funcs}
+
+
 def check_elf_mitigations(path: Path) -> dict[str, Any] | None:
-    """Inspect ELF headers, dynamic entries, notes, and symbols for full security posture."""
+    """Inspect ELF headers, dynamic entries, RWX segments, symbols, glibc versions, and CET."""
     data = path.read_bytes()
     meta = parse_elf_metadata(data)
     if not meta:
@@ -146,6 +228,7 @@ def check_elf_mitigations(path: Path) -> dict[str, Any] | None:
     dyn_offset = 0
     dyn_size = 0
     interp_path: str | None = None
+    rwx_segments: list[int] = []
 
     for i in range(e_phnum):
         off = e_phoff + i * e_phentsize
@@ -169,15 +252,37 @@ def check_elf_mitigations(path: Path) -> dict[str, Any] | None:
             dyn_size = p_filesz
         elif p_type == _PT_INTERP and p_offset + p_filesz <= len(data):
             interp_path = data[p_offset : p_offset + p_filesz].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+        elif p_type == _PT_LOAD and (p_flags & (_PF_W | _PF_X)) == (_PF_W | _PF_X):
+            rwx_segments.append(i)
 
-    # Grab raw .dynstr for RPATH/RUNPATH/DT_NEEDED resolution
+    rwx_sections = [
+        str(s["name"])
+        for s in sec_details
+        if (int(s.get("flags", 0)) & (_SHF_WRITE | _SHF_EXECINSTR)) == (_SHF_WRITE | _SHF_EXECINSTR)
+    ]
+
     dynstr_blob = b""
+    compiler_comment = ""
+    init_array_size = 0
     for sec in sec_details:
-        if sec["name"] == ".dynstr":
-            s_off = int(sec["offset"])
-            s_sz = int(sec["size"])
+        sname = str(sec.get("name", ""))
+        s_off = int(sec.get("offset", 0))
+        s_sz = int(sec.get("size", 0))
+        if sname == ".dynstr" and s_off + s_sz <= len(data):
             dynstr_blob = data[s_off : s_off + min(s_sz, 262_144)]
-            break
+        elif sname == ".comment" and s_off + s_sz <= len(data):
+            compiler_comment = " ".join(
+                p.decode("ascii", errors="ignore")
+                for p in data[s_off : s_off + min(s_sz, 2048)].split(b"\x00")
+                if p
+            )[:120]
+        elif sname in (".init_array", ".preinit_array"):
+            init_array_size += s_sz
+
+    glibc_versions = sorted(
+        {m.group(1).decode("ascii") for m in _GLIBC_VER_RE.finditer(dynstr_blob)},
+        key=lambda v: [int(x) for x in v.split(".")],
+    )
 
     rpath_vals: list[str] = []
     runpath_vals: list[str] = []
@@ -224,6 +329,7 @@ def check_elf_mitigations(path: Path) -> dict[str, Any] | None:
     cet = _parse_cet_features(data, sec_details)
     sections_list = [str(s) for s in meta["sections"]]  # type: ignore[arg-type]
     stripped = ".symtab" not in sections_list
+    sym_info = parse_elf_symbol_table(data, ei_class, endian, sec_details)
 
     api_groups: dict[str, list[str]] = {}
     flagged_apis: list[str] = []
@@ -234,8 +340,8 @@ def check_elf_mitigations(path: Path) -> dict[str, Any] | None:
             flagged_apis.extend(hits)
 
     missing_flags: list[str] = []
-    if not nx:
-        missing_flags.append("-Wl,-z,noexecstack (enable NX)")
+    if not nx or rwx_segments or rwx_sections:
+        missing_flags.append("-Wl,-z,noexecstack (enforce NX / eliminate RWX)")
     if not pie:
         missing_flags.append("-fPIE -pie (enable PIE/ASLR)")
     if relro != "Full":
@@ -257,10 +363,16 @@ def check_elf_mitigations(path: Path) -> dict[str, Any] | None:
         "cet_ibt": cet["ibt"],
         "cet_shstk": cet["shstk"],
         "stripped": stripped,
+        "rwx_segments": rwx_segments,
+        "rwx_sections": rwx_sections,
+        "init_array_bytes": init_array_size,
+        "compiler_comment": compiler_comment,
+        "max_glibc": glibc_versions[-1] if glibc_versions else None,
         "interp": interp_path or "static (no PT_INTERP)",
         "needed_libs": needed_libs,
         "rpath": rpath_vals,
         "runpath": runpath_vals,
+        "defined_functions": sym_info["functions"],
         "flagged_apis": flagged_apis,
         "api_groups": api_groups,
         "recommended_compiler_flags": missing_flags,
@@ -268,7 +380,7 @@ def check_elf_mitigations(path: Path) -> dict[str, Any] | None:
 
 
 def check_pe_mitigations(path: Path) -> dict[str, Any] | None:
-    """Inspect PE32/PE32+ DllCharacteristics (ASLR/DEP/CFG/NoSEH) and /GS cookie indicators."""
+    """Inspect PE32/PE32+ DllCharacteristics (ASLR/DEP/CFG/NoSEH), RWX sections, DLLs, and /GS."""
     data = path.read_bytes()
     meta = parse_pe_metadata(data)
     if not meta:
@@ -280,6 +392,14 @@ def check_pe_mitigations(path: Path) -> dict[str, Any] | None:
     dll_chars = struct.unpack("<H", data[opt_off + 0x46 : opt_off + 0x48])[0]
     gs_cookie = b"__security_cookie" in data or b"__report_gsfailure" in data
 
+    sec_details: list[dict[str, object]] = meta.get("section_details", [])  # type: ignore[assignment]
+    rwx_sections = [
+        str(s["name"])
+        for s in sec_details
+        if (int(s.get("characteristics", 0)) & (_PE_MEM_WRITE | _PE_MEM_EXECUTE)) == (_PE_MEM_WRITE | _PE_MEM_EXECUTE)
+    ]
+    dlls = sorted({m.group(0).decode("ascii", errors="ignore") for m in re.finditer(rb"\b[A-Za-z0-9_-]{2,32}\.dll\b", data, re.IGNORECASE)})[:20]
+
     return {
         "format": meta["format"],
         "arch": meta["arch"],
@@ -290,16 +410,54 @@ def check_pe_mitigations(path: Path) -> dict[str, Any] | None:
         "force_integrity": bool(dll_chars & 0x0080),
         "no_seh": bool(dll_chars & 0x0400),
         "gs_cookie": gs_cookie,
+        "rwx_sections": rwx_sections,
+        "dll_refs": dlls,
     }
 
 
 def audit_c_source(text: str, source: str) -> list[Finding]:
-    """Static defensive security audit for C/C++ source files with remediation advice."""
+    """Static defensive security audit for C/C++ source files (APIs, buffer bounds, UAF, remediation)."""
     findings: list[Finding] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    lines = text.splitlines()
+    buf_sizes: dict[str, int] = {}
+
+    for lineno, line in enumerate(lines, start=1):
         stripped = line.strip()
         if not stripped or stripped.startswith(("//", "/*", "*")):
             continue
+
+        for m_decl in _CHAR_BUF_DECL_RE.finditer(stripped):
+            buf_sizes[m_decl.group(1)] = int(m_decl.group(2))
+
+        for m_read in _BUF_READ_CALL_RE.finditer(stripped):
+            bname = m_read.group(1) or m_read.group(3)
+            rcount = int(m_read.group(2) or m_read.group(4))
+            if bname in buf_sizes and rcount > buf_sizes[bname]:
+                findings.append(
+                    Finding(
+                        plugin="pwn",
+                        title=f"Buffer size mismatch ({bname}[{buf_sizes[bname]}] vs read {rcount} bytes)",
+                        detail=f"[{source}:{lineno}] `{stripped[:120]}` -> Clamp read length to <= {buf_sizes[bname]} (or sizeof({bname}) - 1).",
+                        confidence="high",
+                        data={"line": lineno, "buffer": bname, "capacity": buf_sizes[bname], "requested": rcount},
+                    )
+                )
+
+        m_free = _FREE_CALL_RE.search(stripped)
+        if m_free:
+            ptr = m_free.group(1)
+            lookahead = "\n".join(lines[lineno : min(len(lines), lineno + 3)])
+            if not re.search(rf"\b{re.escape(ptr)}\s*=\s*(?:NULL|0|nullptr)\b", lookahead):
+                findings.append(
+                    Finding(
+                        plugin="pwn",
+                        title=f"Dangling pointer after free({ptr})",
+                        detail=f"[{source}:{lineno}] `{stripped[:120]}` -> Set `{ptr} = NULL;` immediately after `free()` to prevent UAF/double-free.",
+                        confidence="low",
+                        data={"line": lineno, "pointer": ptr},
+                    )
+                )
+
         for title, pattern, conf, remediation in _C_SOURCE_RULES:
             if pattern.search(stripped):
                 findings.append(
@@ -314,29 +472,67 @@ def audit_c_source(text: str, source: str) -> list[Finding]:
     return findings
 
 
+def audit_sandbox_config(text: str, source: str) -> list[Finding]:
+    """Audit Dockerfile / docker-compose / xinetd challenge configs for hardening gaps."""
+    findings: list[Finding] = []
+    lower = text.lower()
+    if "from " in lower and "user " not in lower:
+        findings.append(
+            Finding(
+                plugin="pwn",
+                title="Container configuration lacks non-root USER",
+                detail=f"[{source}] Add a dedicated unprivileged `USER ctf` directive for defense-in-depth.",
+                confidence="medium",
+            )
+        )
+    if "--privileged" in lower or "privileged: true" in lower or "sys_ptrace" in lower:
+        findings.append(
+            Finding(
+                plugin="pwn",
+                title="Elevated container privileges / capabilities enabled",
+                detail=f"[{source}] Avoid `privileged: true` or `SYS_PTRACE` unless strictly required.",
+                confidence="medium",
+            )
+        )
+    if "seccomp" in lower and "unconfined" in lower:
+        findings.append(
+            Finding(
+                plugin="pwn",
+                title="Container seccomp profile set to unconfined",
+                detail=f"[{source}] Enable default or custom restrictive seccomp profile instead of `unconfined`.",
+                confidence="medium",
+            )
+        )
+    return findings
+
+
 class PwnPlugin(BasePlugin):
-    """Static binary hardening auditor (ELF/PE mitigations, RPATH, CET, FORTIFY) and C/C++ security linter."""
+    """Static binary hardening & internals auditor (ELF/PE), C/C++ memory-safety linter, and sandbox config auditor."""
 
     name = "pwn"
     category = "pwn"
-    description = "ELF/PE hardening checker (NX/PIE/RELRO/Canary/FORTIFY/CET/RPATH/ASLR/CFG) and C/C++ source audit"
+    description = "ELF/PE hardening & internals (NX/PIE/RELRO/Canary/FORTIFY/CET/RWX/glibc/symtab), C/C++ bounds/UAF linter, and Dockerfile audit"
     priority = 45
 
     def applies_to(self, ctx: ChallengeContext) -> bool:
-        if ctx.text and any(tok in ctx.text for tok in ("#include", "int main(", "gets(", "printf(")):
+        if ctx.text and any(tok in ctx.text for tok in ("#include", "int main(", "gets(", "printf(", "FROM ")):
             return True
         return any(
             "ELF" in a.magic_type
             or "PE/" in a.magic_type
-            or a.path.suffix.lower() in {".c", ".cpp", ".cc", ".h", ".hpp"}
+            or a.path.suffix.lower() in {".c", ".cpp", ".cc", ".h", ".hpp", ".yml", ".yaml", ".cfg"}
+            or a.path.name.lower() in {"dockerfile", "xinetd.conf"}
             for a in ctx.artifacts
         )
 
     def run(self, ctx: ChallengeContext) -> PluginResult:
         findings: list[Finding] = []
 
-        if ctx.text and any(tok in ctx.text for tok in ("#include", "int main(", "gets(", "printf(")):
-            findings.extend(audit_c_source(ctx.text, "inline C source"))
+        if ctx.text:
+            if any(tok in ctx.text for tok in ("#include", "int main(", "gets(", "printf(")):
+                findings.extend(audit_c_source(ctx.text, "inline C source"))
+            if "FROM " in ctx.text or "privileged" in ctx.text.lower():
+                findings.extend(audit_sandbox_config(ctx.text, "inline config"))
 
         for artifact in ctx.artifacts:
             if "ELF" in artifact.magic_type:
@@ -352,13 +548,46 @@ class PwnPlugin(BasePlugin):
                             f"NX={info['nx']}, PIE={info['pie']}, RELRO={info['relro']}, "
                             f"Canary={info['canary']}, FORTIFY={info['fortify']}, "
                             f"CET(IBT={info['cet_ibt']}, SHSTK={info['cet_shstk']}), "
-                            f"stripped={info['stripped']}, interp={info['needed_libs'][:3] or info['interp']}"
+                            f"stripped={info['stripped']}, glibc={info['max_glibc']}, "
+                            f"interp={info['needed_libs'][:3] or info['interp']}"
                         ),
                         confidence="info",
                         artifact_path=str(artifact.path),
                         data=info,
                     )
                 )
+                if info["rwx_segments"] or info["rwx_sections"]:
+                    findings.append(
+                        Finding(
+                            plugin=self.name,
+                            title="RWX (Writable + Executable) memory mapping detected",
+                            detail=f"{artifact.path.name}: segments={info['rwx_segments']}, sections={info['rwx_sections']}",
+                            confidence="high",
+                            artifact_path=str(artifact.path),
+                        )
+                    )
+                if info["defined_functions"]:
+                    fn_preview = ", ".join(f"{fn['name']}@{fn['addr']}" for fn in info["defined_functions"][:12])
+                    findings.append(
+                        Finding(
+                            plugin=self.name,
+                            title="ELF function symbol table",
+                            detail=f"{artifact.path.name}: {len(info['defined_functions'])} functions ({fn_preview})",
+                            confidence="info",
+                            artifact_path=str(artifact.path),
+                            data={"functions": info["defined_functions"]},
+                        )
+                    )
+                if info["compiler_comment"] or info["init_array_bytes"]:
+                    findings.append(
+                        Finding(
+                            plugin=self.name,
+                            title="Compiler / constructor metadata",
+                            detail=f"{artifact.path.name}: comment={info['compiler_comment']!r}, init_array_bytes={info['init_array_bytes']}",
+                            confidence="info",
+                            artifact_path=str(artifact.path),
+                        )
+                    )
                 if info["rpath"] or info["runpath"]:
                     paths = info["rpath"] + info["runpath"]
                     insecure = any(p in (".", "") or p.startswith(("/tmp", "./", "../")) for p in paths)
@@ -405,17 +634,34 @@ class PwnPlugin(BasePlugin):
                                 f"{artifact.path.name} ({pe_info['format']} {pe_info['arch']}): "
                                 f"ASLR={pe_info['aslr']}, HighEntropyVA={pe_info['high_entropy_va']}, "
                                 f"DEP/NX={pe_info['dep_nx']}, CFG={pe_info['cfg']}, "
-                                f"NoSEH={pe_info['no_seh']}, /GS={pe_info['gs_cookie']}"
+                                f"NoSEH={pe_info['no_seh']}, /GS={pe_info['gs_cookie']}, "
+                                f"rwx_sections={pe_info['rwx_sections']}"
                             ),
                             confidence="info",
                             artifact_path=str(artifact.path),
                             data=pe_info,
                         )
                     )
+                    if pe_info["rwx_sections"]:
+                        findings.append(
+                            Finding(
+                                plugin=self.name,
+                                title="PE RWX section detected",
+                                detail=f"{artifact.path.name}: {pe_info['rwx_sections']}",
+                                confidence="high",
+                                artifact_path=str(artifact.path),
+                            )
+                        )
 
             elif artifact.path.suffix.lower() in {".c", ".cpp", ".cc", ".h", ".hpp"} and artifact.size <= 512 * 1024:
                 src = artifact.path.read_text(encoding="utf-8", errors="ignore")
                 findings.extend(audit_c_source(src, artifact.path.name))
+            elif (
+                artifact.path.name.lower() in {"dockerfile", "docker-compose.yml", "docker-compose.yaml", "xinetd.conf"}
+                or artifact.path.suffix.lower() in {".yml", ".yaml"}
+            ) and artifact.size <= 256 * 1024:
+                cfg_txt = artifact.path.read_text(encoding="utf-8", errors="ignore")
+                findings.extend(audit_sandbox_config(cfg_txt, artifact.path.name))
 
         return PluginResult(
             plugin_name=self.name,

@@ -350,26 +350,28 @@ def parse_elf_metadata(data: bytes) -> dict[str, object] | None:
     sections: list[dict[str, object]] = []
     shstrtab = b""
     if e_shoff and e_shentsize and e_shnum and e_shoff + e_shentsize * e_shnum <= len(data):
-        raw_sections: list[tuple[int, int, int, int]] = []
+        raw_sections: list[tuple[int, int, int, int, int, int]] = []
         for idx in range(e_shnum):
             off = e_shoff + idx * e_shentsize
             if ei_class == 1:
-                sh_name, sh_type, _, _, sh_offset, sh_size = struct.unpack(
-                    f"{endian}IIIIII", data[off : off + 24]
+                sh_name, sh_type, sh_flags, _, sh_offset, sh_size, sh_link = struct.unpack(
+                    f"{endian}IIIIIII", data[off : off + 28]
                 )
             else:
-                sh_name, sh_type, _, _, sh_offset, sh_size = struct.unpack(
-                    f"{endian}IIQQQQ", data[off : off + 40]
+                sh_name, sh_type, sh_flags, _, sh_offset, sh_size, sh_link = struct.unpack(
+                    f"{endian}IIQQQQI", data[off : off + 44]
                 )
-            raw_sections.append((sh_name, sh_type, sh_offset, sh_size))
+            raw_sections.append((sh_name, sh_type, sh_flags, sh_offset, sh_size, sh_link))
         if e_shstrndx < len(raw_sections):
-            _, _, str_off, str_sz = raw_sections[e_shstrndx]
+            _, _, _, str_off, str_sz, _ = raw_sections[e_shstrndx]
             shstrtab = data[str_off : str_off + str_sz]
 
-        for sh_name, sh_type, sh_offset, sh_size in raw_sections:
+        for sh_name, sh_type, sh_flags, sh_offset, sh_size, sh_link in raw_sections:
             name_end = shstrtab.find(b"\x00", sh_name) if shstrtab and sh_name < len(shstrtab) else -1
             name = shstrtab[sh_name:name_end].decode("ascii", errors="ignore") if name_end != -1 else ""
-            sections.append({"name": name, "type": sh_type, "offset": sh_offset, "size": sh_size})
+            sections.append(
+                {"name": name, "type": sh_type, "flags": sh_flags, "offset": sh_offset, "size": sh_size, "link": sh_link}
+            )
 
     dyn_strings: list[str] = []
     for sec in sections:
@@ -424,8 +426,9 @@ def parse_pe_metadata(data: bytes) -> dict[str, object] | None:
             break
         raw_name = data[off : off + 8].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
         raw_size, raw_ptr = struct.unpack("<II", data[off + 16 : off + 24])
+        chars = struct.unpack("<I", data[off + 36 : off + 40])[0]
         sections.append(raw_name)
-        section_details.append({"name": raw_name, "offset": raw_ptr, "size": raw_size})
+        section_details.append({"name": raw_name, "offset": raw_ptr, "size": raw_size, "characteristics": chars})
 
     return {
         "format": pe_kind,
