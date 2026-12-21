@@ -16,7 +16,8 @@ _KEYWORD_WEIGHTS: dict[str, tuple[tuple[str, float], ...]] = {
         ("md5", 2.5), ("sha256", 2.5), ("base64", 1.5), ("padding oracle", 3.0),
         ("ecb", 2.5), ("certificate", 2.5), ("getprime", 3.0), ("bytes_to_long", 3.0),
         ("legendre_symbol", 3.5), ("polynomialring", 3.5), ("small_roots", 3.5), (".lll(", 3.5),
-        ("zmod(", 3.0), ("gf(", 2.5),
+        ("zmod(", 3.0), ("gf(", 2.5), ("lfsr", 3.5), ("stream cipher", 3.0),
+        ("keystream", 3.0), ("biginteger", 3.0),
     ),
     "forensics": (
         ("pcap", 3.5), ("pcapng", 4.0), ("wireshark", 3.5), ("packet", 2.5), ("stego", 3.0),
@@ -26,7 +27,8 @@ _KEYWORD_WEIGHTS: dict[str, tuple[tuple[str, float], ...]] = {
         ("broken", 2.0), ("autopsy", 3.5), ("git fsck", 4.0), ("rdef", 3.0),
         ("evidence", 2.5), ("apt1", 3.0), ("wav", 2.5), ("audio", 2.0),
         ("spectrogram", 3.0), ("usb", 2.0), ("dump", 2.0), ("forensic", 3.0),
-        ("sqlite", 2.0),
+        ("sqlite", 2.0), ("keepass", 3.5), ("kdbx", 3.5), ("domain controller", 3.5),
+        ("active directory", 3.5), ("evtx", 3.5), ("ntds", 3.5), ("kerberos", 3.0),
     ),
     "web": (
         ("http://", 2.5), ("https://", 2.5), ("website", 3.0), ("webapp", 3.0),
@@ -53,7 +55,8 @@ _KEYWORD_WEIGHTS: dict[str, tuple[tuple[str, float], ...]] = {
     "osint": (
         ("osint", 4.0), ("geolocation", 3.5), ("exif", 3.0), ("gps", 3.0),
         ("coordinates", 3.0), ("camera", 2.0), ("photo", 2.0), ("taken", 1.5),
-        ("where was", 3.0), ("which city", 3.0), ("social media", 3.0),
+        ("where was", 3.0), ("which city", 3.0), ("which airport", 3.5),
+        ("flight", 2.5), ("took off", 2.5), ("social media", 3.0),
         ("username", 2.5), ("whois", 3.0), ("wayback", 3.0), ("domain", 2.0),
     ),
     "misc": (
@@ -115,20 +118,32 @@ def classify_challenge(
             scores["web"] += 2.0
             signals.append("url->web")
 
+    has_non_media_code = any(
+        a.path.suffix.lower() in {".py", ".sage", ".c", ".cpp", ".php", ".html", ".css", ".js", ".ts"}
+        or a.path.name.lower() in {"dockerfile", "makefile", "nsjail.cfg"}
+        or "elf" in a.magic_type.lower()
+        for a in artifacts
+    )
+
     for art in artifacts:
         m = art.magic_type.lower()
         sfx = art.path.suffix.lower()
+        stem_low = art.path.stem.lower()
         is_text_like = "text" in m or "ascii" in m
 
-        if any(t in m for t in ("pcap", "sqlite", "disk/filesystem", "matroska", "mp4/", "avi video", "pdf document")):
+        if any(t in m for t in ("pcap", "sqlite", "keepass", "disk/filesystem", "matroska", "mp4/", "avi video", "pdf document")):
             scores["forensics"] += 4.0
             signals.append(f"file:{art.magic_type}->forensics")
         elif any(t in m for t in ("png", "wav", "gif", "bmp", "mp3", "flac", "ogg", "beos resource")):
             scores["forensics"] += 3.5
             signals.append(f"file:{art.magic_type}->forensics")
         elif "jpeg" in m or "tiff" in m or "webp" in m:
-            scores["forensics"] += 3.0
-            scores["osint"] += 2.0
+            if has_non_media_code:
+                scores["forensics"] += 1.5
+                scores["osint"] += 1.0
+            else:
+                scores["forensics"] += 3.0
+                scores["osint"] += 2.0
             signals.append(f"file:{art.magic_type}->forensics/osint")
         elif "intel hex" in m:
             scores["rev"] += 4.0
@@ -143,16 +158,20 @@ def classify_challenge(
         elif sfx in {".apk", ".jar", ".class", ".dex", ".java", ".s", ".asm", ".pyc", ".wasm", ".luac", ".pck"}:
             scores["rev"] += 3.5
             signals.append(f"ext:{sfx}->rev")
-        elif sfx in {".php", ".js", ".ts", ".jsx", ".tsx"}:
+        elif sfx in {".php", ".js", ".ts", ".jsx", ".tsx", ".css", ".scss"}:
             scores["web"] += 3.0
             signals.append(f"ext:{sfx}->web")
         elif sfx in {".html", ".htm"}:
             scores["web"] += 1.5
             signals.append(f"ext:{sfx}->web")
-        elif sfx == ".c" or sfx == ".cpp":
-            scores["pwn"] += 3.0 if has_native_bin else 2.5
-            scores["rev"] += 1.5
-            signals.append(f"ext:{sfx}->pwn/rev")
+        elif sfx in {".c", ".cpp", ".h"}:
+            if any(tok in stem_low for tok in ("lfsr", "cipher", "caesar", "crypto", "biginteger")):
+                scores["crypto"] += 3.5
+                signals.append(f"stem:{stem_low}->crypto")
+            else:
+                scores["pwn"] += 3.0 if has_native_bin else 2.5
+                scores["rev"] += 1.5
+                signals.append(f"ext:{sfx}->pwn/rev")
         elif sfx == ".sage":
             scores["crypto"] += 4.0
             signals.append("ext:.sage->crypto")
@@ -181,12 +200,19 @@ def classify_challenge(
             scores["crypto"] += 3.5
             signals.append("b64_text->crypto")
 
+        if any(tok in stem_low for tok in ("lfsr", "cipher", "caesar", "rsa", "aes", "ecdsa", "elgamal")):
+            scores["crypto"] += 2.5
+            signals.append(f"name:{stem_low}->crypto")
+        if "nsjail" in art.path.name.lower() or "jail" in art.path.name.lower():
+            if has_native_bin:
+                scores["pwn"] += 3.0
+                signals.append("nsjail+bin->pwn")
+            else:
+                scores["misc"] += 4.0
+                signals.append("name:jail->misc")
         if ".exe." in art.path.name.lower() or sfx == ".exe":
             scores["rev"] += 3.5
             signals.append("ext:.exe->rev")
-        if "jail" in art.path.name.lower():
-            scores["misc"] += 4.0
-            signals.append("name:jail->misc")
 
         if "archive_error" in art.metadata:
             scores["forensics"] += 4.0

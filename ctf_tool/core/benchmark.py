@@ -72,18 +72,23 @@ class BenchmarkSummary:
 _CAT_ALIASES: dict[str, str] = {
     "crypto": "crypto",
     "cryptography": "crypto",
+    "cryptography_steganography": "crypto",
     "forensic": "forensics",
     "forensics": "forensics",
+    "digital_forensics": "forensics",
+    "stego": "forensics",
     "web": "web",
     "rev": "rev",
     "reverse": "rev",
     "reversing": "rev",
+    "reverse_engineering": "rev",
     "pwn": "pwn",
     "pwnable": "pwn",
     "binary": "pwn",
     "osint": "osint",
     "misc": "misc",
     "general": "misc",
+    "pyjail": "misc",
 }
 
 
@@ -113,10 +118,23 @@ def _load_directory_challenges(bench_root: Path) -> list[tuple[str, str, Path, d
         for chal_dir in sorted(cat_dir.iterdir()):
             if not chal_dir.is_dir() or chal_dir.name.startswith("."):
                 continue
-            target_dir = chal_dir / "release_files" if (chal_dir / "release_files").is_dir() else chal_dir
+            target_dir = (
+                chal_dir / "dist"
+                if (chal_dir / "dist").is_dir()
+                else (chal_dir / "release_files" if (chal_dir / "release_files").is_dir() else chal_dir)
+            )
             files: list[str] = []
             for p in sorted(target_dir.rglob("*")):
-                if not p.is_file() or p.name in {"README.md", "DESCRIPTION.md", "REHOST.md", "flagCheck", ".flag.sha256"}:
+                rel_low = str(p.relative_to(chal_dir)).lower()
+                if any(
+                    tok in rel_low
+                    for tok in ("solution", "solve", "writeup", "healthcheck", "healthz_webserver", ".git")
+                ):
+                    continue
+                if not p.is_file() or p.name in {
+                    "README.md", "DESCRIPTION.md", "REHOST.md", "flagCheck", ".flag.sha256",
+                    "flag.txt", "flag.md", "challenge.yaml", "challenge.yml",
+                }:
                     continue
                 if p.suffix.lower() in {".md", ".yml", ".yaml", ".dockerfile"} or p.name.lower() == "dockerfile":
                     continue

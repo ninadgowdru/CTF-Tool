@@ -7,7 +7,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-2EA44F)](#design-principles)
 [![Plugins](https://img.shields.io/badge/Plugins-7%20Built--in%20%2B%20Custom-F97316)](#plugin-capabilities)
-[![Tests](https://img.shields.io/badge/Tests-70%20Passing-2EA44F)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-71%20Passing-2EA44F)](#development--testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-EAB308)](LICENSE)
 
 [Quick Start](#quick-start) • [Architecture](#architecture) • [Plugins](#plugin-capabilities) • [CLI Reference](#cli-reference) • [Benchmark](#nyu_ctf_bench-evaluation) • [Extending](#extending-with-custom-plugins)
@@ -182,11 +182,12 @@ ctf-tool decode ./cipher.txt --flag-prefix CTF
 
 ### `kb` — Writeup Knowledge Base (SQLite FTS5)
 
-Includes `24` built-in curated playbook cards and supports indexing local Markdown writeups or `7` recommended public GitHub CTF writeup repositories (`p4-team/ctf`, `cryptohack/ctf_archive`, `pwncollege/ctf-archive`, `sajjadium/ctf-archives`, `picoCTF/ctf-primer`, and `ctfs/write-ups-*`) into `~/.ctf_tool/writeups.db`:
+Includes `26` built-in curated playbook cards and supports indexing local Markdown writeups, `7` baseline repositories (`--recommended`), or `6` expanded corpus repositories (`--extra-corpus`: `nautilus-institute/quals-2022`, `WolvSec/WolvCTF-2025-Challenges-Public`, `SniperOJ/Jeopardy-Writeups`, `0x4m4/BloodCodeCTF`, `Septyem/My-Public-CTF-Challenges`, `CUCTF/ctf-writeups`) into `~/.ctf_tool/writeups.db`:
 
 ```bash
 ctf-tool kb ingest ./my_writeups --event MyCTF2026
 ctf-tool kb sync-github --recommended --allow-network
+ctf-tool kb sync-github --extra-corpus --allow-network
 ctf-tool kb sync-github p4-team/ctf --allow-network
 ctf-tool kb search "rsa wiener"
 ctf-tool kb stats
@@ -245,6 +246,8 @@ Evaluated offline (`allow_network=False`, zero `test`-split leakage, without rea
 | **`sajjadium/ctf-archives` (`ImaginaryCTF 2024`)** | `--split directory` | 53 | **43 (81.1%)** | **53 (100.0%)** | Full category coverage incl. Sage/MP3/PE.xz |
 | **`sajjadium/ctf-archives` (`picoCTF`)** | `--split directory` | 37 | **30 (81.1%)** | **36 (97.3%)** | Auto-solves `miniRSA`, `VaultDoor*`, `caesar`, `13` |
 | **`cryptohack/ctf_archive`** | Offline scan | 75 | **73 (97.3% Crypto/Auth)** | **72 (96.0%)** | Covers `.sage` ECC, LLL/Lattice, GM, AES modes |
+| **`WolvSec/WolvCTF-2025-Challenges-Public`** | `--split directory` | 34 | **20 (58.8%, Top-3: 28/34)** | **34 (100.0%)** | KeePass `.kdbx`, LFSR C headers, OSINT `3/3`, Web `4/4` |
+| **`0x4m4/BloodCodeCTF`** | `--split directory` | 22 | **12 (54.5%, Top-3: 15/22)** | **22 (100.0%)** | Web `5/5`, Forensics `5/5`, PyJail + Dockerfile support |
 
 ---
 
@@ -317,7 +320,7 @@ CTF-Tool/
 │       ├── rev.py                       # Native/Intel HEX/bytecode/APK analyzers & rodata decoders
 │       ├── rev_solvers.py               # AST/AC-3 flag-checker solver, packed-int & Z3/Ghidra/angr
 │       └── web.py                       # JWT, HTTP transcript audit, static SAST rules, passive GET
-└── tests/                               # 70 unit & end-to-end pytest tests
+└── tests/                               # 71 unit & end-to-end pytest tests
 ```
 
 ---
@@ -328,7 +331,7 @@ CTF-Tool/
 uv run --with pytest pytest -v
 ```
 
-Latest verified test run: `70 passed in 3.14s`.
+Latest verified test run: `71 passed in 2.68s`.
 
 ---
 

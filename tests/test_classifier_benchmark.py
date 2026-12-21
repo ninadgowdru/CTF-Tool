@@ -278,3 +278,14 @@ def test_training_sources_sage_java_cert_tar_member_and_dir_benchmark(tmp_path: 
     dir_summary = run_nyu_benchmark(arch, split="directory")
     assert dir_summary.total_challenges == 2
     assert dir_summary.classification_correct == 2
+
+    # 5. Extra corpus features: KeePass .kdbx magic, LFSR C header, AD forensics, and nsjail+ELF vs nsjail+PY
+    kdbx = tmp_path / "vault.kdbx"
+    kdbx.write_bytes(b"\x03\xd9\xa2\x9a\x67\xfb\x4b\xb5" + b"\x00" * 32)
+    kdbx_art, _ = triage_file(kdbx, FlagMatcher())
+    assert kdbx_art.magic_type == "KeePass database (.kdbx)"
+    assert classify_challenge("Open password safe", [kdbx_art]).primary_category == "forensics"
+    assert classify_challenge("Domain controller infiltrated via kerberos", []).primary_category == "forensics"
+    assert classify_challenge("Stream cipher", [_artifact("lfsr_cipher.c", "Text/source (.c)")]).primary_category == "crypto"
+    assert classify_challenge("Pwn service", [_artifact("vuln", "ELF binary"), _artifact("nsjail.cfg", "ASCII/UTF-8 text")]).primary_category == "pwn"
+    assert classify_challenge("Eval puzzle", [_artifact("chall.py", "Text/source (.py)"), _artifact("nsjail.cfg", "ASCII/UTF-8 text")]).primary_category == "misc"

@@ -13,6 +13,7 @@ from ctf_tool import __version__
 from ctf_tool.core.benchmark import run_nyu_benchmark
 from ctf_tool.core.flag import DEFAULT_FLAG_PATTERN, FlagMatcher
 from ctf_tool.core.kb import (
+    ADDITIONAL_CORPUS_REPOS,
     DEFAULT_KB_PATH,
     RECOMMENDED_WRITEUP_REPOS,
     WriteupKB,
@@ -218,9 +219,13 @@ def _cmd_kb_sync_github(args: argparse.Namespace) -> int:
     if not args.allow_network:
         print("Pass --allow-network to clone/download GitHub writeup repositories.", file=sys.stderr)
         return 2
-    repos = list(RECOMMENDED_WRITEUP_REPOS) if args.recommended else args.repos
+    repos: list[str] = list(args.repos)
+    if args.recommended:
+        repos.extend(RECOMMENDED_WRITEUP_REPOS)
+    if args.extra_corpus:
+        repos.extend(ADDITIONAL_CORPUS_REPOS)
     if not repos:
-        print("Specify owner/repo arguments or --recommended.", file=sys.stderr)
+        print("Specify owner/repo arguments, --recommended, or --extra-corpus.", file=sys.stderr)
         return 2
     kb = WriteupKB(Path(args.kb_path))
     total = 0
@@ -365,6 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_kb_sync = kb_sub.add_parser("sync-github", help="Clone/fetch public GitHub CTF writeup repos into KB")
     p_kb_sync.add_argument("repos", nargs="*", help="GitHub owner/repo slugs (e.g. p4-team/ctf)")
     p_kb_sync.add_argument("--recommended", action="store_true", help="Sync built-in list of major CTF writeup archives")
+    p_kb_sync.add_argument("--extra-corpus", action="store_true", help="Sync DEF CON/WolvCTF/SniperOJ/BloodCode/Septyem/CUCTF corpus repos")
     p_kb_sync.add_argument("--kb-path", default=str(DEFAULT_KB_PATH))
     p_kb_sync.add_argument("--allow-network", action="store_true")
     p_kb_sync.set_defaults(func=_cmd_kb_sync_github)

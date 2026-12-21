@@ -100,3 +100,13 @@ def test_structured_kb_schema_solver_script_license_and_leakage_guard(tmp_path: 
     # Leakage guard excludes held-out challenge ID during benchmark evaluation
     filtered = kb.search("Wiener", exclude_challenge_ids={"heldout_rsa"})
     assert all(h["source"] == "curated-playbook" for h in filtered)
+
+
+def test_additional_corpus_registry_and_new_playbooks() -> None:
+    from ctf_tool.core.kb import ADDITIONAL_CORPUS_REPOS, CURATED_PLAYBOOK
+
+    assert "WolvSec/WolvCTF-2025-Challenges-Public" in ADDITIONAL_CORPUS_REPOS
+    assert "nautilus-institute/quals-2022" in ADDITIONAL_CORPUS_REPOS
+    assert len(ADDITIONAL_CORPUS_REPOS) == 6
+    ids = {c.id for c in CURATED_PLAYBOOK}
+    assert {"forensics-keepass-ad", "misc-pyjail-sandbox"} <= ids

@@ -300,6 +300,26 @@ CURATED_PLAYBOOK: tuple[TechniqueCard, ...] = (
             "Audit `malloc`/`calloc`/`realloc`/`free` lifetimes for dangling pointers, signed integer comparisons before unsigned lengths, and `seccomp`/SUID boundaries.",
         ),
     ),
+    TechniqueCard(
+        id="forensics-keepass-ad",
+        category="forensics",
+        title="KeePass (.kdbx) & Active Directory Domain Forensics",
+        triggers=("keepass", "kdbx", "domain controller", "evtx", "ntds", "kerberos"),
+        summary="Enterprise & vault forensics challenges center on KeePass (.kdbx) master-password/keyfile cracking and Active Directory event log / NTDS.dit credential artifacts.",
+        next_steps=(
+            "Inspect `.kdbx` headers (version/KDF) with `keepass2john`, or correlate Windows Event IDs (4624/4625/4688/4768) in `.evtx` captures.",
+        ),
+    ),
+    TechniqueCard(
+        id="misc-pyjail-sandbox",
+        category="misc",
+        title="Python Jail / WasmJail / Sandbox Audit Checklist",
+        triggers=("pyjail", "nsjail", "eval(", "exec(", "blacklist", "whitelist"),
+        summary="Jail challenges constrain builtins, AST nodes, or `nsjail` syscalls while running dynamic Python/JS/Wasm evaluation.",
+        next_steps=(
+            "Review `nsjail.cfg` mount/syscall policies and Python `eval`/`exec` AST filters for unintended builtins or inherited object paths.",
+        ),
+    ),
 )
 
 
@@ -747,6 +767,15 @@ RECOMMENDED_WRITEUP_REPOS: tuple[str, ...] = (
     "picoCTF/ctf-primer",
     "ctfs/write-ups-2017",
     "ctfs/write-ups-2016",
+)
+
+ADDITIONAL_CORPUS_REPOS: tuple[str, ...] = (
+    "nautilus-institute/quals-2022",
+    "WolvSec/WolvCTF-2025-Challenges-Public",
+    "SniperOJ/Jeopardy-Writeups",
+    "0x4m4/BloodCodeCTF",
+    "Septyem/My-Public-CTF-Challenges",
+    "CUCTF/ctf-writeups",
 )
 
 

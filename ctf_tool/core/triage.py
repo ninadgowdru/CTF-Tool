@@ -36,6 +36,7 @@ _MAGIC_SIGNATURES: list[tuple[bytes, str]] = [
     (b"\xa1\xb2\xc3\xd4", "PCAP capture (big-endian)"),
     (b"\x0a\x0d\x0d\x0a", "PCAPNG capture"),
     (b"SQLite format 3\x00", "SQLite 3 database"),
+    (b"\x03\xd9\xa2\x9a", "KeePass database (.kdbx)"),
     (b"dex\n03", "Android DEX bytecode"),
     (b"\xfe\xed\xfa\xce", "Mach-O 32-bit binary"),
     (b"\xce\xfa\xed\xfe", "Mach-O 32-bit binary"),
