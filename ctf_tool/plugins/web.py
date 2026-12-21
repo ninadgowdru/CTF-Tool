@@ -271,6 +271,53 @@ def inspect_html_artifacts(text: str, matcher: FlagMatcher, source: str) -> list
     return findings
 
 
+def audit_http_transcript(text: str, matcher: FlagMatcher, source: str) -> list[Finding]:
+    """Audit raw HTTP request/response transcripts and server route/auth definitions."""
+    findings: list[Finding] = []
+    # Basic auth header decoding
+    for m in re.finditer(r"Authorization:\s*Basic\s+([A-Za-z0-9+/=]{4,128})", text, re.IGNORECASE):
+        try:
+            creds = base64.b64decode(m.group(1)).decode("utf-8", errors="replace")
+            flags = matcher.find_flags(creds)
+            findings.append(
+                Finding(
+                    plugin="web",
+                    title="HTTP Basic Auth credentials decoded",
+                    detail=f"[{source}] {creds[:120]}",
+                    confidence="high" if flags else "medium",
+                    flag_candidate=flags[0] if flags else None,
+                )
+            )
+        except (binascii.Error, ValueError):
+            pass
+
+    # Server version/tech leak & insecure cookie flags in transcripts
+    for hdr in ("Server", "X-Powered-By"):
+        hm = re.search(rf"^{hdr}:\s*([^\r\n]+)", text, re.IGNORECASE | re.MULTILINE)
+        if hm:
+            findings.append(
+                Finding(
+                    plugin="web",
+                    title=f"HTTP response header disclosure ({hdr})",
+                    detail=f"[{source}] {hdr}: {hm.group(1).strip()[:100]}",
+                    confidence="info",
+                )
+            )
+
+    routes = re.findall(r"""@(?:app|router|bp)\.(?:route|get|post|put|delete)\(\s*['"]([^'"]{1,100})['"]""", text)
+    if routes:
+        findings.append(
+            Finding(
+                plugin="web",
+                title="Web server endpoints mapped",
+                detail=f"[{source}] routes={routes[:15]}",
+                confidence="info",
+                data={"routes": routes[:30]},
+            )
+        )
+    return findings
+
+
 def audit_web_source(text: str, source: str) -> list[Finding]:
     """Static security audit for backend/frontend web source code (SQLi/XSS/SSTI/SSRF/IDOR/Auth/Upload/LFI)."""
     findings: list[Finding] = []
@@ -328,6 +375,7 @@ class WebPlugin(BasePlugin):
         if ctx.text:
             findings.extend(inspect_jwts(ctx.text, matcher, "inline text"))
             findings.extend(inspect_html_artifacts(ctx.text, matcher, "inline text"))
+            findings.extend(audit_http_transcript(ctx.text, matcher, "inline text"))
             findings.extend(audit_web_source(ctx.text, "inline text"))
 
         for artifact in ctx.artifacts:
@@ -338,6 +386,7 @@ class WebPlugin(BasePlugin):
                 content = artifact.path.read_text(encoding="utf-8", errors="ignore")
                 findings.extend(inspect_jwts(content, matcher, artifact.path.name))
                 findings.extend(inspect_html_artifacts(content, matcher, artifact.path.name))
+                findings.extend(audit_http_transcript(content, matcher, artifact.path.name))
                 if sfx in {".py", ".php", ".js", ".ts", ".jsx", ".tsx", ".html"}:
                     findings.extend(audit_web_source(content, artifact.path.name))
 

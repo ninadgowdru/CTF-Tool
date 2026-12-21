@@ -100,3 +100,17 @@ def test_portswigger_extended_web_audit_and_jwt_header_checks() -> None:
     jwt_res = inspect_jwts(f"{hdr}.{pl}.sig", FlagMatcher(), "req")
     assert jwt_res and "untrusted header param 'kid'" in jwt_res[0].data["issues"]
     assert "untrusted header param 'jku'" in jwt_res[0].data["issues"]
+
+
+def test_http_transcript_basic_auth_and_route_audit() -> None:
+    import base64
+    from ctf_tool.plugins.web import audit_http_transcript
+
+    b64 = base64.b64encode(b"admin:CTF{basic_auth_ok}").decode()
+    raw_http = (
+        f"GET /admin HTTP/1.1\nAuthorization: Basic {b64}\n"
+        "X-Powered-By: Flask\n@app.route('/admin/users')\n"
+    )
+    hits = audit_http_transcript(raw_http, FlagMatcher(prefix="CTF"), "req.http")
+    assert any(f.flag_candidate == "CTF{basic_auth_ok}" for f in hits)
+    assert any("endpoints mapped" in f.title for f in hits)

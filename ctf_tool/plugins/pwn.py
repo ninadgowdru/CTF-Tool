@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import struct
 from pathlib import Path
@@ -469,7 +470,45 @@ def audit_c_source(text: str, source: str) -> list[Finding]:
                         data={"line": lineno, "remediation": remediation},
                     )
                 )
+
+        # Unformatted non-literal printf/fprintf call check (format string defect)
+        if re.search(r"\b(?:printf|dprintf)\s*\(\s*[A-Za-z_]\w*\s*\)\s*;", stripped):
+            findings.append(
+                Finding(
+                    plugin="pwn",
+                    title="Potential format-string vulnerability (non-literal format arg)",
+                    detail=f"[{source}:{lineno}] `{stripped[:120]}` -> Use `printf(\"%s\", buf);` with a constant format literal.",
+                    confidence="high",
+                    data={"line": lineno},
+                )
+            )
     return findings
+
+
+def audit_binary_gadget_surface(path: Path, info: dict[str, Any]) -> list[Finding]:
+    """Count defensive return-oriented gadget primitives in executable ELF/PE bytes (no chain generation)."""
+    if info.get("arch") not in ("x86_64", "x86"):
+        return []
+    blob = path.read_bytes()[:2_097_152]
+    ret_cnt = blob.count(b"\xc3")
+    pop_rdi_cnt = blob.count(b"\x5f\xc3")
+    pop_rsi_cnt = blob.count(b"\x5e\xc3")
+    syscall_cnt = blob.count(b"\x0f\x05") if info.get("arch") == "x86_64" else blob.count(b"\xcd\x80")
+    pwn_avail = importlib.util.find_spec("pwn") is not None
+    cet_note = "mitigated by CET IBT/SHSTK" if (info.get("cet_ibt") and info.get("cet_shstk")) else "recommend `-fcf-protection=full`"
+    return [
+        Finding(
+            plugin="pwn",
+            title="Control-flow / gadget density defensive audit",
+            detail=(
+                f"{path.name} ({info['arch']}): ret={ret_cnt}, pop_rdi_ret={pop_rdi_cnt}, "
+                f"pop_rsi_ret={pop_rsi_cnt}, syscall={syscall_cnt}; {cet_note} (pwntools_installed={pwn_avail})"
+            ),
+            confidence="info",
+            artifact_path=str(path),
+            data={"ret": ret_cnt, "pop_rdi_ret": pop_rdi_cnt, "pop_rsi_ret": pop_rsi_cnt, "syscall": syscall_cnt},
+        )
+    ]
 
 
 def audit_sandbox_config(text: str, source: str) -> list[Finding]:
@@ -539,6 +578,7 @@ class PwnPlugin(BasePlugin):
                 info = check_elf_mitigations(artifact.path)
                 if not info:
                     continue
+                findings.extend(audit_binary_gadget_surface(artifact.path, info))
                 findings.append(
                     Finding(
                         plugin=self.name,

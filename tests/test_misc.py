@@ -51,3 +51,20 @@ def test_scripts_unicode_qr_and_nmap() -> None:
     titles = {f.title for f in nq}
     assert "Nmap open ports extracted" in titles
     assert "ASCII / Unicode QR-style matrix detected" in titles
+
+
+def test_braille_tap_code_and_qwerty_puzzles() -> None:
+    from ctf_tool.plugins.misc import decode_misc_puzzles
+
+    matcher = FlagMatcher(prefix="CTF")
+    braille = "".join(chr(0x2800 + ord(c)) for c in "CTF{braille_ok}")
+    res_b = decode_misc_puzzles(braille, matcher, "b.txt")
+    assert any(f.flag_candidate == "CTF{braille_ok}" for f in res_b)
+
+    # Tap code: 'C'=1,3 'T'=4,4 'F'=2,1 'A'=1,1 'B'=1,2 'C'=1,3
+    res_t = decode_misc_puzzles("1 3 4 4 2 1 1 1 1 2 1 3", matcher, "tap.txt")
+    assert any("CTFABC" in f.detail for f in res_t)
+
+    # QWERTY shifted 1 key right on letters: C->V, T->Y, F->G, o->p, k->l
+    res_q = decode_misc_puzzles("VYG{pl}", matcher, "keys.txt")
+    assert any(f.flag_candidate == "CTF{ok}" for f in res_q)

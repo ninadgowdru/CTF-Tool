@@ -191,7 +191,13 @@ def verify_flag_candidate(
             "rejected_reason": "Non-printable inner characters",
         }
 
-    if p_low in _CODE_NOISE_PREFIXES or inner.startswith(("%", "#")) or "%}" in candidate or (":" in inner and ";" in inner):
+    if (
+        p_low in _CODE_NOISE_PREFIXES
+        or inner.startswith(("%", "#"))
+        or "%}" in candidate
+        or (":" in inner and ";" in inner)
+        or any(tok in inner for tok in ("<?", "?>", "$_", "->", "=>", "::", "&&", "||", "  "))
+    ):
         return {
             "flag": candidate,
             "verified": False,

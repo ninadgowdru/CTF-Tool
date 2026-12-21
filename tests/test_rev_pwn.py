@@ -441,3 +441,13 @@ def test_pwn_rwx_symtab_glibc_c_bounds_and_dockerfile(tmp_path: Path) -> None:
     df = "FROM ubuntu:latest\nRUN apt-get update\n# --privileged seccomp=unconfined\n"
     df_hits = audit_sandbox_config(df, "Dockerfile")
     assert len(df_hits) == 3
+
+    # 5. Format-string non-literal check + x86_64 gadget surface density audit
+    from ctf_tool.plugins.pwn import audit_binary_gadget_surface
+
+    fmt_hits = audit_c_source("void g(char *u){ printf(u); }\n", "fmt.c")
+    assert any("format-string" in f.title.lower() for f in fmt_hits)
+    bin_p = tmp_path / "toy_x64.elf"
+    bin_p.write_bytes(b"\x7fELF" + b"\x5f\xc3\x5e\xc3\x0f\x05" * 2)
+    g_hits = audit_binary_gadget_surface(bin_p, {"arch": "x86_64", "cet_ibt": False, "cet_shstk": False})
+    assert g_hits and g_hits[0].data["pop_rdi_ret"] == 2 and g_hits[0].data["syscall"] == 2

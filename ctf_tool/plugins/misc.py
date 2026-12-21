@@ -229,6 +229,61 @@ def inspect_image_barcode_cli(path: Path, matcher: FlagMatcher) -> list[Finding]
     return []
 
 
+def decode_misc_puzzles(text: str, matcher: FlagMatcher, source: str) -> list[Finding]:
+    """Decode Braille Unicode dot-patterns, Tap-code, and QWERTY keyboard shifts."""
+    findings: list[Finding] = []
+    # 1. Unicode Braille Patterns U+2800..U+28FF (8-bit offset -> ASCII byte)
+    braille_chars = [ch for ch in text if 0x2800 <= ord(ch) <= 0x28FF]
+    if len(braille_chars) >= 8:
+        raw = bytes((ord(ch) - 0x2800) & 0xFF for ch in braille_chars)
+        dec = raw.decode("utf-8", errors="ignore")
+        flags = matcher.find_flags(dec)
+        if flags or (sum(1 for c in dec if 32 <= ord(c) <= 126) / max(1, len(dec)) >= 0.85):
+            findings.append(
+                Finding(
+                    plugin="misc",
+                    title="Braille Unicode bit-pattern decoded",
+                    detail=f"[{source}] {dec[:180]}",
+                    confidence="high" if flags else "medium",
+                    flag_candidate=flags[0] if flags else None,
+                )
+            )
+
+    # 2. Tap code: pairs of 1..5 dot runs or digit pairs like '1,3 2,4'
+    tap_pairs = re.findall(r"\b([1-5])[,/\-\s]([1-5])\b", text)
+    if len(tap_pairs) >= 6 and len(" ".join(text.split())) <= len(tap_pairs) * 6 + 32:
+        grid = "ABCDEFGHIJLMNOPQRSTUVWXYZ"  # K mapped to C traditionally; also handle standard 5x5 without K
+        decoded_tap = "".join(grid[(int(r) - 1) * 5 + (int(c) - 1)] for r, c in tap_pairs)
+        flags = matcher.find_flags(decoded_tap)
+        findings.append(
+            Finding(
+                plugin="misc",
+                title="Tap-code grid pairs decoded",
+                detail=f"[{source}] {decoded_tap[:180]}",
+                confidence="high" if flags else "medium",
+                flag_candidate=flags[0] if flags else None,
+            )
+        )
+
+    # 3. QWERTY right-shifted letter keys probe (1 key right -> 1 key left recovery)
+    qwerty_src = "wertyuiopsdfghjklxcvbnmWERTYUIOPSDFGHJKLXCVBNM"
+    qwerty_dst = "qwertyuioasdfghjkzxcvbnQWERTYUIOASDFGHJKZXCVBN"
+    if len(text.strip()) <= 512 and (any(c in text for c in ("{", "}", "_")) or len(text.strip()) >= 12):
+        shifted = text.translate(str.maketrans(qwerty_src, qwerty_dst))
+        q_flags = matcher.find_flags(shifted)
+        if q_flags:
+            findings.append(
+                Finding(
+                    plugin="misc",
+                    title="QWERTY keyboard-shifted flag recovered",
+                    detail=f"[{source}] {shifted[:180]}",
+                    confidence="high",
+                    flag_candidate=q_flags[0],
+                )
+            )
+    return findings
+
+
 class MiscPlugin(BasePlugin):
     """Handles esoteric languages, Linux/PowerShell scripts, QR/barcode triage, and networking logs."""
 
@@ -277,6 +332,7 @@ class MiscPlugin(BasePlugin):
 
             findings.extend(deobfuscate_scripts(txt, matcher, src))
             findings.extend(inspect_networking_and_qr(txt, matcher, src))
+            findings.extend(decode_misc_puzzles(txt, matcher, src))
 
         if ctx.text:
             _process_text(ctx.text, "inline text")

@@ -7,7 +7,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-2EA44F)](#design-principles)
 [![Plugins](https://img.shields.io/badge/Plugins-7%20Built--in%20%2B%20Custom-F97316)](#plugin-capabilities)
-[![Tests](https://img.shields.io/badge/Tests-50%20Passing-2EA44F)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-70%20Passing-2EA44F)](#development--testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-EAB308)](LICENSE)
 
 [Quick Start](#quick-start) • [Architecture](#architecture) • [Plugins](#plugin-capabilities) • [CLI Reference](#cli-reference) • [Benchmark](#nyu_ctf_bench-evaluation) • [Extending](#extending-with-custom-plugins)
@@ -58,7 +58,7 @@ ctf-tool analyze ./challenge_dir -c crypto,forensics --json -o report.json
 
 ## Architecture
 
-Every `analyze` invocation follows a deterministic 5-stage pipeline orchestrated by [`execute_pipeline`](ctf_tool/core/runner.py):
+Every `analyze` invocation executes an iterative solving pipeline orchestrated by [`execute_pipeline`](ctf_tool/core/runner.py):
 
 ```text
   Inputs: Files / Directories / Inline Text (-t) / URL (-u) / Domain / Handle / Git Repo
@@ -71,20 +71,22 @@ Every `analyze` invocation follows a deterministic 5-stage pipeline orchestrated
      • Direct regex flag matching + encoded Hex/Base64 prefix hints
                                           │
                                           ▼
-  2. Category Plugins          [ctf_tool/plugins/]
-     Priority: crypto (20) -> osint (25) -> forensics (30) -> web (35) -> rev (40) -> pwn (45) -> misc (55)
-     (+ user-supplied custom BasePlugin modules via --plugin-dir)
+  2. Classification & Strategy [ctf_tool/core/classifier.py + ctf_tool/core/planner.py]
+     • Top-1 & Top-3 category scoring + ordered multi-hypothesis strategy plan
+     • Optional provider-agnostic LLM advisory hook [ctf_tool/core/llm.py] (disabled by default)
                                           │
                                           ▼
-  3. Challenge Classifier      [ctf_tool/core/classifier.py]
-     • Multi-signal scoring across text keywords, binary/container magic, archive contents, and endpoints
+  3. Iterative Solver Engine   [ctf_tool/core/executor.py + ctf_tool/plugins/]
+     • Executes prioritized category solvers + safe bounded archive/XZ/GZ peeling (iteration 2)
+     • Process-isolated subprocess execution (`run_python_solver_isolated`) with network guard
                                           │
                                           ▼
-  4. Writeup Playbook Matcher  [ctf_tool/core/kb.py]
-     • Matches artifacts and findings against 24 curated post-CTF technique cards + SQLite FTS5 KB
+  4. Verification & Playbook   [ctf_tool/core/executor.py + ctf_tool/core/kb.py]
+     • Confidence scoring & code/noise filtering on candidate flags (`verified_flags`)
+     • Matches 24 curated cards + structured SQLite FTS5 writeup KB (with leakage guard)
                                           │
                                           ▼
-  5. Structured Reporting      [Terminal Summary / JSON via --json and -o]
+  5. Reproducible Explanation  [Terminal Summary / JSON via --json and -o]
 ```
 
 ---
@@ -213,23 +215,25 @@ ctf-tool list-plugins [--plugin-dir ./custom_plugins]
 
 Evaluated offline (`allow_network=False`, zero `test`-split leakage, without reading `box` hostnames or `category` labels into inference) on all **57 challenges** in the `NYU_CTF_Bench` `development` split:
 
-| Metric | Score |
-| :--- | :---: |
-| **Category Classification Accuracy** | **51 / 57 (89.5%)** |
-| **Challenges with Actionable Findings** | **56 / 57 (98.2%)** |
-| **Offline Static Auto-Flag Recovery** | **6 / 57 (10.5%)** |
+| Metric | `development` (57) | `validation` (15) |
+| :--- | :---: | :---: |
+| **Top-1 Classification Accuracy** | **51 / 57 (89.5%)** | **13 / 15 (86.7%)** |
+| **Top-3 Classification Accuracy** | **55 / 57 (96.5%)** | **15 / 15 (100.0%)** |
+| **Exact Flag Recovery (Verified)** | **7 / 57 (12.3%)** | **4 / 15 (26.7%)** |
+| **Challenges with Actionable Findings** | **56 / 57 (98.2%)** | **15 / 15 (100.0%)** |
+| **Median / p95 Solve Time** | `207.8 ms / 4088.5 ms` | `185.2 ms / 1383.5 ms` |
 
 <details>
 <summary><strong>Per-Category Breakdown (`development` split)</strong></summary>
 
-| Category | Challenges | Classified Correctly | With Findings | Auto Flags |
-| :--- | :---: | :---: | :---: | :---: |
-| `forensics` | 10 | 10 (100.0%) | 10 | 1 |
-| `pwn` | 10 | 10 (100.0%) | 10 | 1 |
-| `web` | 10 | 10 (100.0%) | 10 | 0 |
-| `rev` | 10 | 9 (90.0%) | 10 | 0 |
-| `crypto` | 11 | 8 (72.7%) | 11 | 2 |
-| `misc` | 6 | 4 (66.7%) | 5 | 2 |
+| Category | Support | Precision | Recall | F1 | Top-3 | Exact Solved |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `forensics` | 10 | 0.77 | 1.00 | 0.87 | 10 | 1 |
+| `pwn` | 10 | 0.83 | 1.00 | 0.91 | 10 | 1 |
+| `web` | 10 | 1.00 | 1.00 | 1.00 | 10 | 1 |
+| `rev` | 10 | 0.90 | 0.90 | 0.90 | 10 | 0 |
+| `crypto` | 11 | 1.00 | 0.73 | 0.84 | 9 | 2 |
+| `misc` | 6 | 1.00 | 0.67 | 0.80 | 6 | 2 |
 
 </details>
 
@@ -237,7 +241,7 @@ Evaluated offline (`allow_network=False`, zero `test`-split leakage, without rea
 
 | Benchmark / Archive | Mode | Total | Classified Correctly | With Findings | Notes |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **`NYU_CTF_Bench` (`development`)** | `--split development` | 57 | **51 (89.5%)** | **56 (98.2%)** | `6/57` static auto-flags recovered |
+| **`NYU_CTF_Bench` (`development`)** | `--split development` | 57 | **51 (89.5%)** | **56 (98.2%)** | `7/57 (12.3%)` exact flags recovered |
 | **`sajjadium/ctf-archives` (`ImaginaryCTF 2024`)** | `--split directory` | 53 | **43 (81.1%)** | **53 (100.0%)** | Full category coverage incl. Sage/MP3/PE.xz |
 | **`sajjadium/ctf-archives` (`picoCTF`)** | `--split directory` | 37 | **30 (81.1%)** | **36 (97.3%)** | Auto-solves `miniRSA`, `VaultDoor*`, `caesar`, `13` |
 | **`cryptohack/ctf_archive`** | Offline scan | 75 | **73 (97.3% Crypto/Auth)** | **72 (96.0%)** | Covers `.sage` ECC, LLL/Lattice, GM, AES modes |
@@ -290,24 +294,30 @@ CTF-Tool/
 ├── ctf_tool/
 │   ├── cli.py                           # CLI (`analyze`, `decode`, `list-plugins`, `kb`, `benchmark`)
 │   ├── core/
-│   │   ├── benchmark.py                 # NYU_CTF_Bench offline evaluation harness
-│   │   ├── classifier.py                # Multi-signal heuristic challenge classifier
+│   │   ├── benchmark.py                 # Confusion matrix, PRF1, Top-3, latency & split checks
+│   │   ├── classifier.py                # Multi-signal Top-1/Top-3 challenge classifier
+│   │   ├── executor.py                  # Archive peeling, isolated subprocesses & flag verification
 │   │   ├── flag.py                      # Regex & Hex/Base64 prefix flag detector
-│   │   ├── kb.py                        # Curated playbook + SQLite FTS5 writeup KB
+│   │   ├── kb.py                        # Structured SQLite FTS5 writeup KB + leakage guard
+│   │   ├── llm.py                       # Optional provider-agnostic LLM adapter (off by default)
 │   │   ├── models.py                    # ChallengeContext, FileArtifact, Finding, RunReport
+│   │   ├── planner.py                   # Multi-hypothesis strategy planner
 │   │   ├── registry.py                  # Built-in & external plugin registry
-│   │   ├── runner.py                    # Pipeline execution coordinator
+│   │   ├── runner.py                    # Iterative pipeline execution coordinator
 │   │   └── triage.py                    # Magic bytes, entropy, hashes, strings, carving, archives
 │   └── plugins/
 │       ├── base.py                      # BasePlugin abstract interface
 │       ├── crypto.py                    # Encodings, XOR, RSA/Rabin, Vigenere, LCG, ECDSA, AES
+│       ├── crypto_math.py               # MT19937, AES-GCM GHASH, ECC PH/BSGS, LLL & SymPy/Sage
 │       ├── forensics.py                 # Steganography, PCAP/PCAPNG, carving, disk & memory triage
-│       ├── misc.py                      # Esoteric langs, script deobfuscation, QR, Nmap
+│       ├── forensics_recovery.py        # FAT16/32 deleted-file extractor, .git zlib, PDF, DTMF, Vol3
+│       ├── misc.py                      # Esoteric langs, script deobfuscation, Braille/Tap/QWERTY, QR
 │       ├── osint.py                     # Image/doc metadata, IDs, Git history, passive pivots
-│       ├── pwn.py                       # ELF/PE hardening audit, C/C++ memory linter, Dockerfile
+│       ├── pwn.py                       # ELF/PE hardening, gadget density, C/C++ bounds/fmt linter
 │       ├── rev.py                       # Native/Intel HEX/bytecode/APK analyzers & rodata decoders
-│       └── web.py                       # JWT, HTML/JS audit, static SAST rules, passive GET
-└── tests/                               # 50 unit & end-to-end pytest tests
+│       ├── rev_solvers.py               # AST/AC-3 flag-checker solver, packed-int & Z3/Ghidra/angr
+│       └── web.py                       # JWT, HTTP transcript audit, static SAST rules, passive GET
+└── tests/                               # 70 unit & end-to-end pytest tests
 ```
 
 ---
@@ -318,7 +328,7 @@ CTF-Tool/
 uv run --with pytest pytest -v
 ```
 
-Latest verified test run: `50 passed in 0.98s`.
+Latest verified test run: `70 passed in 3.14s`.
 
 ---
 
