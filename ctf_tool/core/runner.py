@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ctf_tool.core.flag import FlagMatcher
+from ctf_tool.core.kb import match_playbook
 from ctf_tool.core.models import ChallengeContext, Finding, PluginResult, RunReport
 from ctf_tool.core.registry import PluginRegistry
 from ctf_tool.core.triage import triage_file
@@ -79,11 +80,24 @@ def execute_pipeline(
             seen_flags.add(finding.flag_candidate)
             flags_found.append(finding.flag_candidate)
 
+    matched_cards = match_playbook(ctx.artifacts, all_findings, ctx.text)
+    playbook_hints = [
+        {
+            "id": card.id,
+            "category": card.category,
+            "title": card.title,
+            "summary": card.summary,
+            "next_steps": list(card.next_steps),
+        }
+        for card in matched_cards
+    ]
+
     return RunReport(
         triage=ctx.artifacts,
         triage_findings=triage_findings,
         results=results,
         flags_found=flags_found,
+        playbook_hints=playbook_hints,
     )
 
 

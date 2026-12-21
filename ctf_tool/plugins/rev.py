@@ -199,6 +199,16 @@ def _inspect_binary_file(path: Path, strings_preview: list[str]) -> list[Finding
                 artifact_path=str(path),
             )
         )
+    if b"UPX!" in data or b"UPX0" in data:
+        findings.append(
+            Finding(
+                plugin="rev",
+                title="UPX packer signature detected",
+                detail=f"{path.name} appears packed with UPX (unpack with `upx -d` before deep reversing)",
+                confidence="medium",
+                artifact_path=str(path),
+            )
+        )
     return findings
 
 

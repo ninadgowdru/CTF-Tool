@@ -35,6 +35,8 @@ _MAGIC_SIGNATURES: list[tuple[bytes, str]] = [
     (b"\xa1\xb2\xc3\xd4", "PCAP capture (big-endian)"),
     (b"\x0a\x0d\x0d\x0a", "PCAPNG capture"),
     (b"SQLite format 3\x00", "SQLite 3 database"),
+    (b"\xca\xfe\xba\xbe", "Java .class / Mach-O universal"),
+    (b"\x00asm", "WebAssembly (.wasm)"),
     (b"RIFF", "RIFF container (WAV/AVI/WebP)"),
     (b"ID3", "MP3 audio (ID3)"),
     (b"fLaC", "FLAC audio"),
@@ -74,6 +76,10 @@ def detect_magic(data: bytes, path: Path | None = None) -> str:
             return label
     if len(data) > 262 and data[257:262] == b"ustar":
         return "TAR archive"
+    if data[:4] == b"RIFF" and len(data) >= 12 and data[8:12] == b"WAVE":
+        return "WAV audio (RIFF)"
+    if len(data) >= 16 and data[2:4] == b"\x0d\x0a" and (path and path.suffix.lower() == ".pyc"):
+        return "Python bytecode (.pyc)"
     sample = data[:4096]
     printable = sum(1 for b in sample if 32 <= b <= 126 or b in (9, 10, 13))
     if printable / len(sample) > 0.9:

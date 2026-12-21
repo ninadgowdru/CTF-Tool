@@ -158,6 +158,72 @@ def _try_url(s: str) -> str | None:
     return None
 
 
+def _try_base85(s: str) -> str | None:
+    compact = s.strip()
+    if len(compact) < 5 or "\n" in compact:
+        return None
+    for fn in (base64.b85decode, base64.a85decode):
+        try:
+            raw = fn(compact)
+            decoded = raw.decode("utf-8", errors="strict")
+            if decoded != s and _printable_ratio(decoded) >= 0.85:
+                return decoded
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            continue
+    return None
+
+
+def _try_decimal_ascii(s: str) -> str | None:
+    parts = re.split(r"[\s,]+", s.strip())
+    if len(parts) < 4 or not all(p.isdigit() for p in parts):
+        return None
+    nums = [int(p) for p in parts]
+    if all(9 <= n <= 126 for n in nums):
+        decoded = bytes(nums).decode("ascii", errors="ignore")
+        if _printable_ratio(decoded) >= 0.85:
+            return decoded
+    return None
+
+
+def _try_octal_ascii(s: str) -> str | None:
+    parts = re.split(r"[\s,]+", s.strip())
+    if len(parts) < 4 or not all(re.fullmatch(r"[0-7]{2,3}", p) for p in parts):
+        return None
+    nums = [int(p, 8) for p in parts]
+    if all(9 <= n <= 126 for n in nums):
+        decoded = bytes(nums).decode("ascii", errors="ignore")
+        if _printable_ratio(decoded) >= 0.85:
+            return decoded
+    return None
+
+
+def _rail_fence_decrypt(text: str, rails: int) -> str:
+    n = len(text)
+    if rails < 2 or rails >= n:
+        return text
+    pattern: list[int] = []
+    rail, step = 0, 1
+    for _ in range(n):
+        pattern.append(rail)
+        if rail == 0:
+            step = 1
+        elif rail == rails - 1:
+            step = -1
+        rail += step
+    counts = [pattern.count(r) for r in range(rails)]
+    slices: list[list[str]] = []
+    idx = 0
+    for c in counts:
+        slices.append(list(text[idx : idx + c]))
+        idx += c
+    pos = [0] * rails
+    out: list[str] = []
+    for r in pattern:
+        out.append(slices[r][pos[r]])
+        pos[r] += 1
+    return "".join(out)
+
+
 @dataclass(slots=True)
 class DecodeHit:
     """Decoded candidate string produced along an encoding pipeline."""
@@ -173,7 +239,7 @@ def decode_pipeline(
     matcher: FlagMatcher,
     max_depth: int = 4,
 ) -> list[DecodeHit]:
-    """Run BFS decoding over common CTF encodings and Caesar shifts."""
+    """Run BFS decoding over common CTF encodings, Caesar shifts, and Rail Fence."""
     hits: list[DecodeHit] = []
     seen: set[str] = {initial}
     queue: deque[tuple[str, list[str]]] = deque([(initial, [])])
@@ -181,8 +247,11 @@ def decode_pipeline(
     decoders = (
         ("base64", _try_base64),
         ("base32", _try_base32),
+        ("base85", _try_base85),
         ("hex", _try_hex),
         ("binary", _try_binary),
+        ("decimal", _try_decimal_ascii),
+        ("octal", _try_octal_ascii),
         ("morse", _try_morse),
         ("url", _try_url),
     )
@@ -204,7 +273,7 @@ def decode_pipeline(
                 seen.add(nxt)
                 queue.append((nxt, [*chain, name]))
 
-        # Check Caesar shifts on leaf/short strings containing letters
+        # Check Caesar shifts & Rail Fence on short strings
         if len(current) <= 512 and any(c.isalpha() for c in current):
             for shift in range(1, 26):
                 shifted = _caesar_shift(current, shift)
@@ -217,6 +286,17 @@ def decode_pipeline(
                     label = "rot13" if shift == 13 else f"caesar(-{shift})"
                     hits.append(
                         DecodeHit(chain=[*chain, label], value=shifted, flags=flags, score=score)
+                    )
+            for rails in range(2, min(8, len(current))):
+                rf = _rail_fence_decrypt(current, rails)
+                if rf in seen:
+                    continue
+                flags = matcher.find_flags(rf)
+                score = _english_score(rf)
+                if flags or score >= 1.05:
+                    seen.add(rf)
+                    hits.append(
+                        DecodeHit(chain=[*chain, f"railfence({rails})"], value=rf, flags=flags, score=score)
                     )
 
     hits.sort(key=lambda h: (bool(h.flags), h.score), reverse=True)
@@ -304,6 +384,47 @@ def _parse_int(token: str) -> int:
     return int(token, 16) if token.lower().startswith("0x") else int(token, 10)
 
 
+def _pollard_p_minus_1(n: int, bound: int = 5000) -> tuple[int, int] | None:
+    if n <= 3 or n % 2 == 0:
+        return None
+    a = 2
+    for j in range(2, bound + 1):
+        a = pow(a, j, n)
+        if j % 10 == 0 or j == bound:
+            g = math.gcd(a - 1, n)
+            if 1 < g < n:
+                return g, n // g
+            if g == n:
+                return None
+    return None
+
+
+def _egcd(a: int, b: int) -> tuple[int, int, int]:
+    if a == 0:
+        return b, 0, 1
+    g, y, x = _egcd(b % a, a)
+    return g, x - (b // a) * y, y
+
+
+def _hastad_broadcast(moduli: list[int], ciphers: list[int], e: int) -> int | None:
+    if e < 2 or len(moduli) < e or len(ciphers) < e:
+        return None
+    mods = moduli[:e]
+    cts = ciphers[:e]
+    total_m = 1
+    for n_i in mods:
+        total_m *= n_i
+    acc = 0
+    for n_i, c_i in zip(mods, cts):
+        m_i = total_m // n_i
+        if math.gcd(m_i, n_i) != 1:
+            return None
+        inv = pow(m_i, -1, n_i)
+        acc = (acc + c_i * m_i * inv) % total_m
+    root, exact = _integer_nth_root(acc, e)
+    return root if exact else None
+
+
 def solve_rsa_text(text: str, matcher: FlagMatcher) -> list[Finding]:
     """Attempt standard textbook RSA attacks on parsed (n, e, c, p, q) values."""
     vars_found: dict[str, list[int]] = {}
@@ -312,13 +433,23 @@ def solve_rsa_text(text: str, matcher: FlagMatcher) -> list[Finding]:
         val = _parse_int(match.group(2))
         vars_found.setdefault(key, []).append(val)
 
+    # Also capture numbered variants like n1, e1, c1, n2, e2, c2
+    numbered_re = re.compile(r"\b([nec])(\d+)\b\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)", re.IGNORECASE)
+    for match in numbered_re.finditer(text):
+        key = match.group(1).lower()
+        val = _parse_int(match.group(3))
+        vars_found.setdefault(key, []).append(val)
+
     if "c" not in vars_found or "e" not in vars_found:
         return []
 
     findings: list[Finding] = []
-    e = vars_found["e"][0]
-    c = vars_found["c"][0]
-    n = vars_found["n"][0] if "n" in vars_found else None
+    es = vars_found["e"]
+    cs = vars_found["c"]
+    ns = vars_found.get("n", [])
+    e = es[0]
+    c = cs[0]
+    n = ns[0] if ns else None
 
     def record_plaintext(method: str, m: int) -> None:
         decoded = _int_to_text(m)
@@ -348,7 +479,27 @@ def solve_rsa_text(text: str, matcher: FlagMatcher) -> list[Finding]:
     if n is None or n <= 1:
         return findings
 
-    # 2. Small e (c = m^e without wrap-around)
+    # 2. Common Modulus Attack (same n, two coprime exponents e1, e2 and c1, c2)
+    if len(es) >= 2 and len(cs) >= 2 and (len(ns) == 1 or (len(ns) >= 2 and ns[0] == ns[1])):
+        g, a, b = _egcd(es[0], es[1])
+        if g == 1:
+            try:
+                m_cm = (pow(cs[0], a, n) * pow(cs[1], b, n)) % n
+                record_plaintext("Common Modulus attack", m_cm)
+                if findings:
+                    return findings
+            except ValueError:
+                pass
+
+    # 3. Hastad's Broadcast Attack (same small e across >= e moduli/ciphertexts)
+    if 2 <= e <= 11 and len(ns) >= e and len(cs) >= e and len(set(ns[:e])) == e:
+        m_hastad = _hastad_broadcast(ns, cs, e)
+        if m_hastad is not None:
+            record_plaintext(f"Hastad broadcast (e={e})", m_hastad)
+            if findings:
+                return findings
+
+    # 4. Small e (c = m^e without wrap-around)
     if 1 < e <= 17:
         for k in range(0, 100):
             root, exact = _integer_nth_root(c + k * n, e)
@@ -356,8 +507,7 @@ def solve_rsa_text(text: str, matcher: FlagMatcher) -> list[Finding]:
                 record_plaintext(f"small e={e} root (k={k})", root)
                 return findings
 
-    # 3. Shared prime across multiple moduli in input
-    ns = vars_found.get("n", [])
+    # 5. Shared prime across multiple moduli in input
     if len(ns) >= 2:
         for i in range(len(ns)):
             for j in range(i + 1, len(ns)):
@@ -371,13 +521,13 @@ def solve_rsa_text(text: str, matcher: FlagMatcher) -> list[Finding]:
                         record_plaintext("common GCD across moduli", pow(c, d, ns[i]))
                         return findings
 
-    # 4. Wiener's attack for small d
+    # 6. Wiener's attack for small d
     d_wiener = _wiener_attack(e, n)
     if d_wiener is not None:
         record_plaintext("Wiener small-d attack", pow(c, d_wiener, n))
         return findings
 
-    # 5. Fermat factorization for close primes
+    # 7. Fermat factorization for close primes
     if n.bit_length() <= 4096:
         factors = _fermat_factor(n)
         if factors:
@@ -386,6 +536,17 @@ def solve_rsa_text(text: str, matcher: FlagMatcher) -> list[Finding]:
             if math.gcd(e, phi) == 1:
                 d = pow(e, -1, phi)
                 record_plaintext("Fermat close-primes factorization", pow(c, d, n))
+                return findings
+
+    # 8. Pollard's p-1 for smooth (p-1)
+    if n.bit_length() <= 4096:
+        factors = _pollard_p_minus_1(n)
+        if factors:
+            p, q = factors
+            phi = (p - 1) * (q - 1)
+            if math.gcd(e, phi) == 1:
+                d = pow(e, -1, phi)
+                record_plaintext("Pollard p-1 smooth-factor attack", pow(c, d, n))
                 return findings
 
     return findings
@@ -423,6 +584,78 @@ def solve_single_byte_xor(data: bytes, matcher: FlagMatcher) -> list[Finding]:
     return findings
 
 
+def solve_repeating_key_xor(data: bytes, matcher: FlagMatcher) -> list[Finding]:
+    """Recover repeating-key XOR plaintexts via Index of Coincidence and column frequency."""
+    if len(data) < 20 or len(data) > 16_384:
+        return []
+
+    max_k = min(24, len(data) // 3)
+    if max_k < 2:
+        return []
+
+    # Rank candidate key lengths by normalized Hamming distance (lower is better)
+    scored_lengths: list[tuple[float, int]] = []
+    for k in range(2, max_k + 1):
+        blocks = min(6, len(data) // k - 1)
+        if blocks >= 1:
+            dist = 0
+            for b_idx in range(blocks):
+                a = data[b_idx * k : (b_idx + 1) * k]
+                b = data[(b_idx + 1) * k : (b_idx + 2) * k]
+                dist += sum((x ^ y).bit_count() for x, y in zip(a, b))
+            scored_lengths.append((dist / (blocks * k), k))
+        else:
+            matches = sum(1 for i in range(len(data) - k) if data[i] == data[i + k])
+            scored_lengths.append((8.0 - 8.0 * (matches / (len(data) - k)), k))
+    scored_lengths.sort()
+
+    findings: list[Finding] = []
+    for _, key_len in scored_lengths[:6]:
+        key_bytes = bytearray()
+        valid = True
+        for col in range(key_len):
+            col_bytes = data[col::key_len]
+            best_b = -1
+            best_col_score = -1.0
+            for cand in range(256):
+                decoded = bytes(b ^ cand for b in col_bytes)
+                if any(b < 9 or (14 <= b < 32) or b >= 127 for b in decoded):
+                    continue
+                col_score = sum(
+                    1.0 if ((97 <= b <= 122) or b == 32)
+                    else (0.45 if (65 <= b <= 90) or (48 <= b <= 57) else 0.15)
+                    for b in decoded
+                ) / len(decoded)
+                if col_score > best_col_score:
+                    best_col_score = col_score
+                    best_b = cand
+            if best_b == -1:
+                valid = False
+                break
+            key_bytes.append(best_b)
+        if not valid:
+            continue
+        plain_bytes = bytes(b ^ key_bytes[i % key_len] for i, b in enumerate(data))
+        try:
+            plain = plain_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            continue
+        flags = matcher.find_flags(plain)
+        score = _english_score(plain)
+        if flags or score >= 0.85:
+            findings.append(
+                Finding(
+                    plugin="crypto",
+                    title=f"Repeating-key XOR candidate (key_len={key_len}, key={bytes(key_bytes)!r})",
+                    detail=plain.strip().replace("\n", " ")[:180],
+                    confidence="high" if flags else "medium",
+                    flag_candidate=flags[0] if flags else None,
+                    data={"xor_key_hex": key_bytes.hex(), "key_len": key_len},
+                )
+            )
+    return findings
+
+
 class CryptoPlugin(BasePlugin):
     """Decodes layered encodings, single-byte XOR, and weak RSA parameters."""
 
@@ -456,6 +689,8 @@ class CryptoPlugin(BasePlugin):
                 text_blobs.append((artifact.path.name, raw.decode("utf-8", errors="ignore")))
             else:
                 xor_hits = solve_single_byte_xor(raw, matcher)
+                if not any(f.flag_candidate for f in xor_hits):
+                    xor_hits.extend(solve_repeating_key_xor(raw, matcher))
                 for f in xor_hits:
                     f.artifact_path = str(artifact.path)
                 findings.extend(xor_hits)
@@ -489,7 +724,10 @@ class CryptoPlugin(BasePlugin):
                     and len(cleaned) % 2 == 0
                     and re.fullmatch(r"[0-9a-fA-F]+", cleaned)
                 ):
-                    xor_hits = solve_single_byte_xor(bytes.fromhex(cleaned), matcher)
+                    raw_hex = bytes.fromhex(cleaned)
+                    xor_hits = solve_single_byte_xor(raw_hex, matcher)
+                    if not any(f.flag_candidate for f in xor_hits):
+                        xor_hits.extend(solve_repeating_key_xor(raw_hex, matcher))
                     findings.extend(xor_hits)
 
             # 3. RSA math checks

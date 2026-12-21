@@ -10,6 +10,7 @@ from typing import Sequence
 
 from ctf_tool import __version__
 from ctf_tool.core.flag import DEFAULT_FLAG_PATTERN, FlagMatcher
+from ctf_tool.core.kb import DEFAULT_KB_PATH, WriteupKB, fetch_ctftime_recent_events
 from ctf_tool.core.models import ChallengeContext, Finding, RunReport
 from ctf_tool.core.registry import PluginRegistry
 from ctf_tool.core.runner import execute_pipeline, expand_input_paths
@@ -69,6 +70,13 @@ def _print_report(report: RunReport) -> None:
         for f in res.findings:
             print(_format_finding(f))
 
+    if report.playbook_hints:
+        print("\n=== Writeup Playbook Hints ===")
+        for hint in report.playbook_hints:
+            print(f"  [{hint['category'].upper()}] {hint['title']}: {hint['summary']}")
+            for step in hint["next_steps"]:
+                print(f"      -> {step}")
+
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
     registry = _build_registry(args.plugin_dir)
@@ -127,6 +135,43 @@ def _cmd_list_plugins(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_kb_ingest(args: argparse.Namespace) -> int:
+    kb = WriteupKB(Path(args.kb_path))
+    count = kb.ingest_directory(Path(args.directory), event_name=args.event)
+    print(f"Indexed {count} writeup files into {kb.db_path}")
+    return 0
+
+
+def _cmd_kb_search(args: argparse.Namespace) -> int:
+    kb = WriteupKB(Path(args.kb_path))
+    hits = kb.search(args.query, limit=args.limit)
+    if not hits:
+        print("No matching playbook cards or indexed writeups found.")
+        return 0
+    for h in hits:
+        tools_part = f" | tools: {h['tools']}" if h["tools"] else ""
+        print(f"[{h['category'].upper()}] {h['title']} ({h['event']}{tools_part})")
+        print(f"  {h['snippet']}")
+        print(f"  source: {h['source']}")
+    return 0
+
+
+def _cmd_kb_stats(args: argparse.Namespace) -> int:
+    kb = WriteupKB(Path(args.kb_path))
+    st = kb.stats()
+    print(json.dumps(st, indent=2))
+    return 0
+
+
+def _cmd_kb_ctftime(args: argparse.Namespace) -> int:
+    if not args.allow_network:
+        print("Pass --allow-network to query https://ctftime.org/api/v1/events/.", file=sys.stderr)
+        return 2
+    events = fetch_ctftime_recent_events(limit=args.limit)
+    print(json.dumps(events, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the root CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -170,6 +215,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_list = sub.add_parser("list-plugins", help="List available built-in and custom plugins")
     p_list.add_argument("--plugin-dir", help="Optional custom plugin directory")
     p_list.set_defaults(func=_cmd_list_plugins)
+
+    p_kb = sub.add_parser("kb", help="Manage and search the post-CTF writeup knowledge base")
+    kb_sub = p_kb.add_subparsers(dest="kb_command", required=True)
+
+    p_kb_ingest = kb_sub.add_parser("ingest", help="Index a local directory of Markdown/text writeups")
+    p_kb_ingest.add_argument("directory", help="Path to cloned writeups repo or folder")
+    p_kb_ingest.add_argument("--event", help="Optional CTF event name override")
+    p_kb_ingest.add_argument("--kb-path", default=str(DEFAULT_KB_PATH))
+    p_kb_ingest.set_defaults(func=_cmd_kb_ingest)
+
+    p_kb_search = kb_sub.add_parser("search", help="Search curated playbook and indexed writeups")
+    p_kb_search.add_argument("query", help="Search keywords (e.g. 'rsa wiener', 'png ihdr')")
+    p_kb_search.add_argument("--limit", type=int, default=10)
+    p_kb_search.add_argument("--kb-path", default=str(DEFAULT_KB_PATH))
+    p_kb_search.set_defaults(func=_cmd_kb_search)
+
+    p_kb_stats = kb_sub.add_parser("stats", help="Show knowledge base statistics")
+    p_kb_stats.add_argument("--kb-path", default=str(DEFAULT_KB_PATH))
+    p_kb_stats.set_defaults(func=_cmd_kb_stats)
+
+    p_kb_ctf = kb_sub.add_parser("ctftime-events", help="Fetch recent events via CTFtime v1 API")
+    p_kb_ctf.add_argument("--limit", type=int, default=15)
+    p_kb_ctf.add_argument("--allow-network", action="store_true")
+    p_kb_ctf.set_defaults(func=_cmd_kb_ctftime)
 
     return parser
 

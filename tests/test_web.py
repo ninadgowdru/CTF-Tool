@@ -41,3 +41,15 @@ def test_html_comment_and_sourcemap(tmp_path: Path) -> None:
     res = WebPlugin().run(ctx)
     assert res.ran
     assert any(f.flag_candidate == "CTF{html_comment_flag}" for f in res.findings)
+
+
+def test_js_atob_charcode_and_hidden_input() -> None:
+    b64 = base64.b64encode(b"CTF{js_atob_ok}").decode()
+    nums = ", ".join(str(b) for b in b"CTF{charcode_ok}")
+    html = (
+        f'<form><input type="hidden" name="secret" value="CTF{{hidden_inp}}"></form>'
+        f'<script>const a = atob("{b64}"); const b = String.fromCharCode({nums});</script>'
+    )
+    findings = inspect_html_artifacts(html, FlagMatcher(prefix="CTF"), "app.html")
+    flags = {f.flag_candidate for f in findings if f.flag_candidate}
+    assert {"CTF{js_atob_ok}", "CTF{charcode_ok}", "CTF{hidden_inp}"} <= flags

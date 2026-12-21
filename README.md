@@ -6,11 +6,12 @@ A modular, zero-dependency Python 3.11+ CLI framework for Jeopardy-style CTF **t
 
 - **Universal Triage (`ctf_tool/core/triage.py`)**: Magic-byte file detection, Shannon entropy, SHA256/MD5 hashes, ASCII/UTF-16LE string extraction, flag regex + encoded prefix hints, embedded signature scanning, and safe ZIP/TAR metadata listing.
 - **Plugin System (`ctf_tool/plugins/`)**:
-  - `crypto`: Recursive BFS encoding pipeline (Base64, Base32, Hex, Binary, Morse, URL, ROT13/Caesar), single-byte XOR frequency solver, and textbook RSA math solver (given `p,q`, small `e` root, shared modulus GCD, Wiener's attack, Fermat factorization).
-  - `forensics`: Pure-Python PNG chunk/metadata/trailing-EOF/LSB extractor, JPEG/PDF trailing-EOF detector, and classic PCAP payload parser.
-  - `rev`: Pure-Python ELF32/ELF64 and PE32/PE32+ header, section, symbol, and static keyword inspector.
+  - `crypto`: Recursive BFS encoding pipeline (Base64, Base32, Base85/ASCII85, Hex, Binary, Decimal/Octal ASCII, Morse, URL, ROT13/Caesar, Rail Fence), single-byte & repeating-key XOR solver, and RSA math solver (given `p,q`, Common Modulus, Håstad Broadcast, small `e` root, shared modulus GCD, Wiener's attack, Fermat factorization, Pollard `p-1`).
+  - `forensics`: Pure-Python PNG chunk/`IHDR` CRC dimension-repair/LSB extractor, WAV PCM LSB & trailing-chunk inspector, GIF comment/trailer inspector, JPEG/PDF trailing-EOF detector, and classic PCAP/PCAPNG parser.
+  - `rev`: Pure-Python ELF32/ELF64 and PE32/PE32+ header, section, symbol, UPX signature, and static keyword inspector.
   - `pwn`: Pure-Python ELF hardening/mitigation checker (`NX`, `PIE`, `RELRO`, `Stack Canary`) and imported C API inventory.
-  - `web`: JWT decoder & configuration audit, HTML comment & source-map extractor, and optional passive HTTP GET header audit (`--allow-network`).
+  - `web`: JWT decoder & configuration audit, HTML comment, hidden form input, source-map, and JS `atob()` / `String.fromCharCode()` decoder, plus optional passive HTTP GET header audit (`--allow-network`).
+- **Writeup Knowledge Base (`ctf_tool/core/kb.py`)**: Built-in curated post-CTF technique playbook automatically matched during `analyze`, plus SQLite FTS5 indexing (`kb ingest` / `kb search`) for local Markdown writeup archives (such as cloned GitHub CTF writeup repos) and optional CTFtime event listing (`kb ctftime-events --allow-network`).
 - **Custom Plugins**: Drop any `.py` subclass of `BasePlugin` into a folder and load it with `--plugin-dir`.
 
 ## Usage

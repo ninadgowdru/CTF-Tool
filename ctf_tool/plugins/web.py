@@ -17,6 +17,9 @@ from ctf_tool.plugins.base import BasePlugin
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*(?![A-Za-z0-9_-])")
 _HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
 _SOURCE_MAP_RE = re.compile(r"sourceMappingURL\s*=\s*([^\s*]+)")
+_CHARCODE_RE = re.compile(r"String\.fromCharCode\(\s*([0-9,\s]{6,500})\s*\)")
+_ATOB_RE = re.compile(r"""atob\(\s*['"]([A-Za-z0-9+/=]{8,512})['"]\s*\)""")
+_HIDDEN_INPUT_RE = re.compile(r"""<input[^>]+type=['"]?hidden['"]?[^>]*>""", re.IGNORECASE)
 
 _SEC_HEADERS = (
     "Content-Security-Policy",
@@ -98,6 +101,54 @@ def inspect_html_artifacts(text: str, matcher: FlagMatcher, source: str) -> list
                 title="Source map reference detected",
                 detail=f"[{source}] sourceMappingURL={m.group(1)}",
                 confidence="info",
+            )
+        )
+
+    for m in _CHARCODE_RE.finditer(text):
+        try:
+            nums = [int(x.strip()) for x in m.group(1).split(",") if x.strip()]
+            if all(9 <= n <= 126 for n in nums):
+                decoded = bytes(nums).decode("ascii", errors="ignore")
+                flags = matcher.find_flags(decoded)
+                findings.append(
+                    Finding(
+                        plugin="web",
+                        title="Decoded JS String.fromCharCode()",
+                        detail=f"[{source}] {decoded[:180]}",
+                        confidence="high" if flags else "medium",
+                        flag_candidate=flags[0] if flags else None,
+                    )
+                )
+        except ValueError:
+            pass
+
+    for m in _ATOB_RE.finditer(text):
+        try:
+            decoded = base64.b64decode(m.group(1)).decode("utf-8", errors="ignore")
+            if decoded:
+                flags = matcher.find_flags(decoded)
+                findings.append(
+                    Finding(
+                        plugin="web",
+                        title="Decoded JS atob()",
+                        detail=f"[{source}] {decoded[:180]}",
+                        confidence="high" if flags else "medium",
+                        flag_candidate=flags[0] if flags else None,
+                    )
+                )
+        except (binascii.Error, ValueError):
+            pass
+
+    for m in _HIDDEN_INPUT_RE.finditer(text):
+        tag = " ".join(m.group(0).split())
+        flags = matcher.find_flags(tag)
+        findings.append(
+            Finding(
+                plugin="web",
+                title="Hidden HTML form input",
+                detail=f"[{source}] {tag[:180]}",
+                confidence="high" if flags else "low",
+                flag_candidate=flags[0] if flags else None,
             )
         )
     return findings

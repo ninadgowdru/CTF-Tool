@@ -97,6 +97,7 @@ class RunReport:
     triage_findings: list[Finding]
     results: list[PluginResult]
     flags_found: list[str]
+    playbook_hints: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize complete report to JSON-friendly dictionary."""
@@ -105,4 +106,5 @@ class RunReport:
             "triage": [a.to_dict() for a in self.triage],
             "triage_findings": [asdict(f) for f in self.triage_findings],
             "results": [r.to_dict() for r in self.results],
+            "playbook_hints": self.playbook_hints,
         }
