@@ -34,7 +34,7 @@ def extract_safe_intermediate_artifacts(
     artifacts: list[FileArtifact],
     work_dir: Path,
     max_files: int = 35,
-    max_total_bytes: int = 24 * 1024 * 1024,
+    max_total_bytes: int = 64 * 1024 * 1024,
 ) -> tuple[list[Path], list[Path]]:
     """Safely unpack archives and single-file compressed blobs inside work_dir (bomb & traversal guarded)."""
     extracted_files: list[Path] = []
@@ -113,7 +113,7 @@ def extract_safe_intermediate_artifacts(
                                 break
                             if info.is_dir() or (info.flag_bits & 0x1):
                                 continue
-                            if info.file_size <= 0 or info.file_size > 16 * 1024 * 1024:
+                            if info.file_size <= 0 or info.file_size > 48 * 1024 * 1024:
                                 continue
                             dest = _safe_target(sub_root, info.filename)
                             if dest is None:

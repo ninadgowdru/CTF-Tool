@@ -13,6 +13,13 @@ from pathlib import Path
 from ctf_tool.core.flag import FlagMatcher
 from ctf_tool.core.models import ChallengeContext, FileArtifact, Finding, PluginResult
 from ctf_tool.plugins.base import BasePlugin
+from ctf_tool.plugins.forensics_recovery import (
+    analyze_wav_dtmf_spectrum,
+    extract_fat_filesystem,
+    inspect_git_objects_raw,
+    inspect_pdf_streams,
+    run_volatility3_optional,
+)
 
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _ASCII_RUN_RE = re.compile(rb"[\x20-\x7e]{5,}")
@@ -456,6 +463,7 @@ def inspect_wav(path: Path, matcher: FlagMatcher) -> list[Finding]:
     findings: list[Finding] = []
     pos = 12
     channels = 1
+    sample_rate = 44100
     bits_per_sample = 16
     pcm_data = b""
 
@@ -466,7 +474,7 @@ def inspect_wav(path: Path, matcher: FlagMatcher) -> list[Finding]:
         cend = min(len(data), cstart + csz)
         chunk = data[cstart:cend]
         if cid == b"fmt " and len(chunk) >= 16:
-            _, channels, _, _, _, bits_per_sample = struct.unpack("<HHIIHH", chunk[:16])
+            _, channels, sample_rate, _, _, bits_per_sample = struct.unpack("<HHIIHH", chunk[:16])
         elif cid == b"data":
             pcm_data = chunk
         pos = cstart + csz + (csz & 1)
@@ -501,6 +509,8 @@ def inspect_wav(path: Path, matcher: FlagMatcher) -> list[Finding]:
                     artifact_path=str(path),
                 )
             )
+    if pcm_data:
+        findings.extend(analyze_wav_dtmf_spectrum(pcm_data, sample_rate, channels, bits_per_sample, path.name))
     return findings
 
 
@@ -842,6 +852,7 @@ def inspect_disk_or_sqlite(path: Path, matcher: FlagMatcher) -> list[Finding]:
                 data={"filesystems": fs_tags},
             )
         )
+    findings.extend(extract_fat_filesystem(path, matcher))
     return findings
 
 
@@ -914,6 +925,8 @@ class ForensicsPlugin(BasePlugin):
                 findings.extend(inspect_gif(artifact.path, matcher))
             elif "JPEG" in artifact.magic_type or "PDF" in artifact.magic_type:
                 findings.extend(inspect_eof_trailing(artifact.path, artifact, matcher))
+                if "PDF" in artifact.magic_type:
+                    findings.extend(inspect_pdf_streams(artifact.path, matcher))
 
             if artifact.embedded_signatures:
                 findings.extend(inspect_carved_embedded(artifact.path, artifact, matcher, carve_dir=carve_dir))
@@ -940,9 +953,15 @@ class ForensicsPlugin(BasePlugin):
                 findings.extend(inspect_disk_or_sqlite(artifact.path, matcher))
             elif sfx in {".dmp", ".vmem", ".mem"} or ("Binary" in artifact.magic_type and artifact.size >= 1_048_576):
                 findings.extend(inspect_memory_dump(artifact.path, matcher))
+                findings.extend(run_volatility3_optional(artifact.path))
             elif ("text" in artifact.magic_type.lower() or sfx in {".txt", ".md", ".html"}) and artifact.size <= 512 * 1024:
                 txt = artifact.path.read_text(encoding="utf-8", errors="ignore")
                 findings.extend(inspect_text_stego(txt, matcher, artifact.path.name))
+
+        for gpath in ctx.extra.get("git_dirs", []):
+            gdir = Path(gpath)
+            if gdir.is_dir():
+                findings.extend(inspect_git_objects_raw(gdir, matcher))
 
         return PluginResult(
             plugin_name=self.name,
