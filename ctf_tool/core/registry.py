@@ -34,11 +34,12 @@ class PluginRegistry:
         """Import and register all built-in category plugins."""
         from ctf_tool.plugins.crypto import CryptoPlugin
         from ctf_tool.plugins.forensics import ForensicsPlugin
+        from ctf_tool.plugins.osint import OsintPlugin
         from ctf_tool.plugins.pwn import PwnPlugin
         from ctf_tool.plugins.rev import RevPlugin
         from ctf_tool.plugins.web import WebPlugin
 
-        for cls in (CryptoPlugin, ForensicsPlugin, RevPlugin, PwnPlugin, WebPlugin):
+        for cls in (CryptoPlugin, OsintPlugin, ForensicsPlugin, WebPlugin, RevPlugin, PwnPlugin):
             self.register(cls())
 
     def load_external_dir(self, plugin_dir: Path) -> list[str]:

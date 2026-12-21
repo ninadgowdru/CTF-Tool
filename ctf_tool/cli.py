@@ -10,7 +10,13 @@ from typing import Sequence
 
 from ctf_tool import __version__
 from ctf_tool.core.flag import DEFAULT_FLAG_PATTERN, FlagMatcher
-from ctf_tool.core.kb import DEFAULT_KB_PATH, WriteupKB, fetch_ctftime_recent_events
+from ctf_tool.core.kb import (
+    DEFAULT_KB_PATH,
+    RECOMMENDED_WRITEUP_REPOS,
+    WriteupKB,
+    fetch_ctftime_recent_events,
+    sync_github_writeup_repo,
+)
 from ctf_tool.core.models import ChallengeContext, Finding, RunReport
 from ctf_tool.core.registry import PluginRegistry
 from ctf_tool.core.runner import execute_pipeline, expand_input_paths
@@ -81,9 +87,17 @@ def _print_report(report: RunReport) -> None:
 def _cmd_analyze(args: argparse.Namespace) -> int:
     registry = _build_registry(args.plugin_dir)
     files = expand_input_paths(args.files)
-    if not files and not args.text and not args.url:
-        print("Error: provide at least one file, --text, or --url.", file=sys.stderr)
+    if not files and not args.text and not args.url and not args.domain and not args.handle and not args.git_dir:
+        print("Error: provide at least one file, --text, --url, --domain, --handle, or --git-dir.", file=sys.stderr)
         return 2
+
+    extra: dict[str, object] = {}
+    if args.domain:
+        extra["osint_domain"] = args.domain
+    if args.handle:
+        extra["osint_handle"] = args.handle
+    if args.git_dir:
+        extra["git_dirs"] = args.git_dir
 
     ctx = ChallengeContext(
         files=files,
@@ -92,6 +106,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         flag_pattern=args.flag_regex,
         flag_prefix=args.flag_prefix,
         allow_network=args.allow_network,
+        extra=extra,
     )
     categories = (
         {c.strip().lower() for c in args.categories.split(",") if c.strip()}
@@ -172,6 +187,24 @@ def _cmd_kb_ctftime(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_kb_sync_github(args: argparse.Namespace) -> int:
+    if not args.allow_network:
+        print("Pass --allow-network to clone/download GitHub writeup repositories.", file=sys.stderr)
+        return 2
+    repos = list(RECOMMENDED_WRITEUP_REPOS) if args.recommended else args.repos
+    if not repos:
+        print("Specify owner/repo arguments or --recommended.", file=sys.stderr)
+        return 2
+    kb = WriteupKB(Path(args.kb_path))
+    total = 0
+    for slug in repos:
+        count = sync_github_writeup_repo(slug, kb)
+        total += count
+        print(f"Synced {slug}: {count} writeup files indexed")
+    print(f"Total indexed in run: {total} -> {kb.db_path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the root CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -194,8 +227,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze.add_argument(
         "-c",
         "--categories",
-        help="Comma-separated categories to run (crypto,forensics,rev,pwn,web)",
+        help="Comma-separated categories to run (crypto,osint,forensics,rev,pwn,web)",
     )
+    p_analyze.add_argument("--domain", help="Target domain for passive OSINT (with --allow-network)")
+    p_analyze.add_argument("--handle", help="Target username/handle for OSINT lookups (with --allow-network)")
+    p_analyze.add_argument("--git-dir", action="append", help="Local repo/directory containing .git history to inspect")
     p_analyze.add_argument("--plugin-dir", help="Directory containing custom BasePlugin modules")
     p_analyze.add_argument(
         "--allow-network",
@@ -239,6 +275,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_kb_ctf.add_argument("--limit", type=int, default=15)
     p_kb_ctf.add_argument("--allow-network", action="store_true")
     p_kb_ctf.set_defaults(func=_cmd_kb_ctftime)
+
+    p_kb_sync = kb_sub.add_parser("sync-github", help="Clone/fetch public GitHub CTF writeup repos into KB")
+    p_kb_sync.add_argument("repos", nargs="*", help="GitHub owner/repo slugs (e.g. p4-team/ctf)")
+    p_kb_sync.add_argument("--recommended", action="store_true", help="Sync built-in list of major CTF writeup archives")
+    p_kb_sync.add_argument("--kb-path", default=str(DEFAULT_KB_PATH))
+    p_kb_sync.add_argument("--allow-network", action="store_true")
+    p_kb_sync.set_defaults(func=_cmd_kb_sync_github)
 
     return parser
 

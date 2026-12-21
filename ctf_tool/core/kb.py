@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sqlite3
+import subprocess
+import tempfile
 import urllib.error
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -156,6 +160,83 @@ CURATED_PLAYBOOK: tuple[TechniqueCard, ...] = (
         next_steps=(
             "Inspect source maps (`*.js.map`), `robots.txt`, `.well-known/`, and hidden form inputs.",
             "Verify JWT algorithm validation (`alg: none` rejection, asymmetric/symmetric key separation, `exp` checks).",
+        ),
+    ),
+    TechniqueCard(
+        id="osint-geolocation",
+        category="osint",
+        title="OSINT Image & Geolocation Walkthrough",
+        triggers=("exif", "gps", "coordinates", "jpeg", "openstreetmap", "xmp"),
+        summary="Geolocation CTFs combine EXIF/XMP metadata with visual clues: sun/shadow angles, utility poles, road markings, bollards, signage, and Overpass Turbo queries.",
+        next_steps=(
+            "Inspect EXIF GPS/DateTimeOriginal/Model and XMP Creator/History first.",
+            "Cross-reference architectural features, street signs, language/script, and sun azimuth (SunCalc) with Overpass Turbo / OpenStreetMap.",
+        ),
+    ),
+    TechniqueCard(
+        id="osint-handles-domains",
+        category="osint",
+        title="OSINT Identity, Domain, CT Logs & Wayback Pivoting",
+        triggers=("email", "handle", "dns", "crt.sh", "wayback", "github", "git commit"),
+        summary="Username/domain OSINT writeups pivot across Git commit emails, DNS TXT/SPF records, Certificate Transparency SANs, and Wayback Machine archives.",
+        next_steps=(
+            "Check `.git` history (`git log`) for author emails/names and deleted secrets.",
+            "Query DNS TXT records, `crt.sh` Certificate Transparency logs, Wayback Machine CDX, and public GitHub user gists/repos.",
+        ),
+    ),
+    TechniqueCard(
+        id="osint-ids-docs-chain",
+        category="osint",
+        title="OSINT Document Metadata, Snowflakes, UUIDv1 & Blockchain",
+        triggers=("snowflake", "uuidv1", "pdf_", "office_", "blockchain", "eth=", "btc="),
+        summary="Document & timeline OSINT challenges leak author names/software in PDF/Office XML, creation times in Discord/Twitter Snowflakes, MACs in UUIDv1, and wallet flows on explorers.",
+        next_steps=(
+            "Extract PDF Info/XMP and Office `docProps/core.xml` author/company fields.",
+            "Decode 64-bit Snowflake IDs and UUIDv1 timestamps/MACs to correlate event timelines.",
+        ),
+    ),
+    TechniqueCard(
+        id="crypto-aes-ecc-lattice",
+        category="crypto",
+        title="AES Modes, ECC & Lattice CTF Walkthrough",
+        triggers=("ecb", "cbc", "iv", "nonce", "elliptic", "curve", "lattice", "lll"),
+        summary="Beyond RSA, crypto CTFs test ECB block-shuffling, CBC bit-flipping/padding oracles, CTR nonce reuse, invalid/anomalous ECC curves, and LLL biased-nonce/knapsack reductions.",
+        next_steps=(
+            "Check for identical 16-byte ciphertext blocks (ECB) or reused stream/CTR nonces (XOR ciphertexts).",
+            "For ECC, verify curve order factors (Pohlig-Hellman), p == order (Smart's attack), or point-on-curve validation.",
+        ),
+    ),
+    TechniqueCard(
+        id="forensics-disk-memory-usb",
+        category="forensics",
+        title="Disk Image, Memory Dump & USB HID Forensics",
+        triggers=("sqlite", "ext4", "ntfs", "vmem", "volatility", "usb", "keyboard", "hid"),
+        summary="Advanced forensics walkthroughs recover deleted files from disk images/MFT, inspect Volatility `pslist`/`cmdline`/`filescan`, or decode USB HID keystrokes from PCAPs.",
+        next_steps=(
+            "For PCAPs with USB URB traffic, extract `usb.capdata` / `usbhid.data` and map HID scan codes to keystrokes.",
+            "For memory dumps, list processes (`pslist`), command lines (`cmdline`), and scan file objects (`filescan`).",
+        ),
+    ),
+    TechniqueCard(
+        id="rev-mobile-wasm-antidebug",
+        category="rev",
+        title="Mobile (APK), WebAssembly & Anti-Debug Walkthrough",
+        triggers=("apk", "android", "dex", "wasm", "ptrace", "upx"),
+        summary="Modern reversing CTFs use Android APKs (`classes.dex` + native `.so`), WebAssembly (`wasm2wat`), Go/Rust symbols, or `ptrace`/timing anti-debug checks.",
+        next_steps=(
+            "Decompile APK DEX via `jadx` and inspect `AndroidManifest.xml` / `res/values/strings.xml`.",
+            "Convert `.wasm` to `.wat` (`wasm2wat`) and inspect data sections/export functions.",
+        ),
+    ),
+    TechniqueCard(
+        id="misc-blockchain-cloud-hw",
+        category="misc",
+        title="Blockchain, Container Layers & Hardware/RF Walkthrough",
+        triggers=("solidity", "contract", "docker", "tar_entries", "uart", "spi", "i2c", "saleae"),
+        summary="Modern Misc/Cloud/HW CTFs hide flags in Solidity `private` storage slots, deleted Docker image layers, or logic-analyzer UART/SPI/I2C captures.",
+        next_steps=(
+            "For container tarballs, inspect each layer tarball in `manifest.json` (files deleted in later layers remain in earlier layers).",
+            "For hardware captures, decode UART baud rate / SPI MOSI-MISO / I2C frames into ASCII bytes.",
         ),
     ),
 )
@@ -396,15 +477,84 @@ def fetch_ctftime_recent_events(limit: int = 15) -> list[dict[str, Any]]:
 
     events: list[dict[str, Any]] = []
     for item in data:
-        events.append(
-            {
-                "id": item.get("id"),
-                "title": item.get("title"),
-                "format": item.get("format"),
-                "start": item.get("start"),
-                "finish": item.get("finish"),
-                "ctftime_url": item.get("ctftime_url"),
-                "url": item.get("url"),
-            }
-        )
+            events.append(
+                {
+                    "id": item.get("id"),
+                    "title": item.get("title"),
+                    "format": item.get("format"),
+                    "start": item.get("start"),
+                    "finish": item.get("finish"),
+                    "ctftime_url": item.get("ctftime_url"),
+                    "url": item.get("url"),
+                }
+            )
     return events
+
+
+RECOMMENDED_WRITEUP_REPOS: tuple[str, ...] = (
+    "p4-team/ctf",
+    "ctfs/write-ups-2017",
+    "ctfs/write-ups-2016",
+    "ctfs/write-ups-2015",
+    "ctfs/write-ups-2014",
+)
+
+
+def sync_github_writeup_repo(repo_slug: str, kb: WriteupKB, cache_dir: Path | None = None) -> int:
+    """Download/clone a public GitHub CTF writeup repository (owner/repo) and ingest it into WriteupKB."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_slug.strip()):
+        raise ValueError(f"Invalid GitHub repo slug (expected owner/repo): {repo_slug!r}")
+
+    target_root = cache_dir or (DEFAULT_KB_PATH.parent / "repos")
+    target_root.mkdir(parents=True, exist_ok=True)
+    repo_dir = target_root / repo_slug.replace("/", "__")
+
+    if shutil.which("git"):
+        if (repo_dir / ".git").is_dir():
+            proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "pull", "--ff-only"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"git pull failed: {proc.stderr.strip()}")
+        else:
+            if repo_dir.exists():
+                shutil.rmtree(repo_dir)
+            proc = subprocess.run(
+                ["git", "clone", "--depth", "1", f"https://github.com/{repo_slug}.git", str(repo_dir)],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"git clone failed: {proc.stderr.strip()}")
+        return kb.ingest_directory(repo_dir, event_name=repo_slug)
+
+    # Fallback without git CLI: GitHub archive zipball
+    zip_url = f"https://api.github.com/repos/{repo_slug}/zipball"
+    req = urllib.request.Request(
+        zip_url,
+        headers={"User-Agent": "ctf-tool/0.2 (https://github.com/ninadgowdru/CTF-Tool)"},
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        zpath = Path(tmp) / "repo.zip"
+        with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310
+            zpath.write_bytes(resp.read())
+        if repo_dir.exists():
+            shutil.rmtree(repo_dir)
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(zpath, "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                target = (repo_dir / member.filename).resolve()
+                if not str(target).startswith(str(repo_dir.resolve())):
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    return kb.ingest_directory(repo_dir, event_name=repo_slug)
