@@ -15,6 +15,11 @@ from typing import Any
 from ctf_tool.core.flag import FlagMatcher
 from ctf_tool.core.models import ChallengeContext, Finding, PluginResult
 from ctf_tool.plugins.base import BasePlugin
+from ctf_tool.plugins.rev_solvers import (
+    extract_packed_int_constants,
+    run_ghidra_headless_optional,
+    solve_byte_constraints,
+)
 
 _ELF_MACHINES = {
     0x03: "x86",
@@ -1295,12 +1300,15 @@ class RevPlugin(BasePlugin):
 
         if ctx.text:
             findings.extend(extract_byte_arrays(ctx.text, matcher, "inline text"))
+            findings.extend(extract_packed_int_constants(ctx.text, matcher, "inline text", prefix=ctx.flag_prefix))
+            findings.extend(solve_byte_constraints(ctx.text, matcher, "inline text", prefix=ctx.flag_prefix))
 
         for artifact in ctx.artifacts:
             mtype = artifact.magic_type
             sfx = artifact.path.suffix.lower()
             if any(t in mtype for t in ("ELF", "PE/", "Mach-O")):
                 findings.extend(_inspect_native_binary(artifact.path, artifact.strings_preview, matcher, prefix=ctx.flag_prefix))
+                findings.extend(run_ghidra_headless_optional(artifact.path))
             elif "Python bytecode" in mtype or sfx == ".pyc":
                 findings.extend(inspect_pyc(artifact.path.read_bytes(), matcher, artifact.path.name, prefix=ctx.flag_prefix))
             elif "Java .class" in mtype or sfx == ".class":
@@ -1322,6 +1330,8 @@ class RevPlugin(BasePlugin):
             elif sfx in {".c", ".cpp", ".py", ".s", ".asm", ".java", ".txt"} and artifact.size <= 512 * 1024:
                 txt = artifact.path.read_text(encoding="utf-8", errors="ignore")
                 findings.extend(extract_byte_arrays(txt, matcher, artifact.path.name))
+                findings.extend(extract_packed_int_constants(txt, matcher, str(artifact.path), prefix=ctx.flag_prefix))
+                findings.extend(solve_byte_constraints(txt, matcher, str(artifact.path), prefix=ctx.flag_prefix))
                 if sfx == ".java":
                     findings.extend(inspect_java_checker(txt, matcher, str(artifact.path), prefix=ctx.flag_prefix))
 
