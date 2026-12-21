@@ -345,6 +345,7 @@ def decode_pipeline(
     initial: str,
     matcher: FlagMatcher,
     max_depth: int = 4,
+    include_classical: bool = True,
 ) -> list[DecodeHit]:
     """Run BFS decoding over common CTF encodings, Caesar shifts, and Rail Fence."""
     hits: list[DecodeHit] = []
@@ -385,7 +386,7 @@ def decode_pipeline(
                 queue.append((nxt, [*chain, name]))
 
         # Check Caesar, ROT47, Atbash, Reverse, Affine & Rail Fence on short strings
-        if len(current) <= 512:
+        if include_classical and len(current) <= 512:
             for label, transformed in (
                 ("rot47", _rot47(current)),
                 ("atbash", _atbash(current)),
@@ -400,7 +401,7 @@ def decode_pipeline(
                             DecodeHit(chain=[*chain, label], value=transformed, flags=flags, score=score)
                         )
 
-        if len(current) <= 512 and any(c.isalpha() for c in current):
+        if include_classical and len(current) <= 512 and any(c.isalpha() for c in current):
             for shift in range(1, 26):
                 shifted = _caesar_shift(current, shift)
                 if shifted in seen:
@@ -1526,8 +1527,11 @@ class CryptoPlugin(BasePlugin):
                 if 6 <= len(stripped) <= 4096 and stripped not in candidates:
                     candidates.append(stripped)
 
+            is_code_file = source.lower().endswith(
+                (".php", ".html", ".htm", ".js", ".ts", ".jsx", ".tsx", ".css", ".sql", ".tpl", ".c", ".cpp", ".java", ".py", ".sage", ".md")
+            )
             for cand in candidates[:40]:
-                for hit in decode_pipeline(cand, matcher):
+                for hit in decode_pipeline(cand, matcher, include_classical=not is_code_file):
                     findings.append(
                         Finding(
                             plugin=self.name,

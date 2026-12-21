@@ -50,6 +50,7 @@ def _print_report(report: RunReport) -> None:
 
     if report.classification:
         prim = report.classification.get("primary_category", "unknown")
+        top3 = report.classification.get("top_categories", [])
         scores = report.classification.get("scores", {})
         top = ", ".join(
             f"{k}={v:.1f}"
@@ -57,7 +58,18 @@ def _print_report(report: RunReport) -> None:
             if v > 0
         )
         print(f"\n=== Challenge Classification ===")
-        print(f"  predicted: {prim.upper()}" + (f" ({top})" if top else ""))
+        print(f"  predicted: {prim.upper()} (top-3: {', '.join(top3)})" + (f" [{top}]" if top else ""))
+
+    if report.strategy:
+        print(f"\n=== Strategy Plan (iterations={report.iterations}) ===")
+        for hyp in report.strategy[:5]:
+            print(f"  - {hyp['plugin_name']:10s} | score={hyp['priority_score']} | {hyp['rationale']}")
+
+    if report.verified_flags:
+        print("\n=== Flag Verification Summary ===")
+        for vf in report.verified_flags[:8]:
+            status = "VERIFIED" if vf.get("verified") else "REJECTED"
+            print(f"  [{status:8s} conf={vf['confidence_score']:.2f}] {vf['flag']} ({vf['plugin']}: {vf['evidence']})")
 
     if report.triage:
         print("\n=== File Triage ===")

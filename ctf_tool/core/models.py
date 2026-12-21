@@ -91,7 +91,7 @@ class PluginResult:
 
 @dataclass(slots=True)
 class RunReport:
-    """Complete triage and plugin execution report."""
+    """Complete triage, planning, solver execution, verification, and explanation report."""
 
     triage: list[FileArtifact]
     triage_findings: list[Finding]
@@ -99,12 +99,20 @@ class RunReport:
     flags_found: list[str]
     playbook_hints: list[dict[str, Any]] = field(default_factory=list)
     classification: dict[str, Any] = field(default_factory=dict)
+    strategy: list[dict[str, Any]] = field(default_factory=list)
+    verified_flags: list[dict[str, Any]] = field(default_factory=list)
+    iterations: int = 1
+    explanation: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize complete report to JSON-friendly dictionary."""
         return {
             "flags_found": self.flags_found,
+            "verified_flags": self.verified_flags,
             "classification": self.classification,
+            "strategy": self.strategy,
+            "iterations": self.iterations,
+            "explanation": self.explanation,
             "triage": [a.to_dict() for a in self.triage],
             "triage_findings": [asdict(f) for f in self.triage_findings],
             "results": [r.to_dict() for r in self.results],
