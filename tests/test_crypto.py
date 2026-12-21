@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import base64
 import math
+import zlib
 
 from ctf_tool.core.flag import FlagMatcher
 from ctf_tool.core.models import ChallengeContext
 from ctf_tool.plugins.crypto import (
     CryptoPlugin,
+    _is_probable_prime,
+    crib_xor_prefix,
     decode_pipeline,
+    detect_ecb_blocks,
+    parse_pem_rsa_pubkeys,
+    solve_ecdsa_nonce_reuse,
+    solve_lcg_text,
     solve_repeating_key_xor,
     solve_rsa_text,
     solve_single_byte_xor,
+    solve_vigenere,
 )
 
 
@@ -161,3 +169,124 @@ def test_rsa_common_modulus_hastad_and_pollard() -> None:
     m_p = int.from_bytes(b"CTF{p1}", "big")
     c_p = pow(m_p, e_p, n_p)
     assert any(f.flag_candidate == "CTF{p1}" for f in solve_rsa_text(f"n={n_p}\ne={e_p}\nc={c_p}", matcher))
+
+
+def test_hardened_encodings_vigenere_and_xor_crib() -> None:
+    matcher = FlagMatcher(prefix="CTF")
+
+    # base64 + zlib inflate
+    b64z = base64.b64encode(zlib.compress(b"CTF{zlib_inflate_win}")).decode()
+    assert any("CTF{zlib_inflate_win}" in h.flags for h in decode_pipeline(b64z, matcher))
+
+    # rot47, atbash, reverse, affine
+    rot47_s = "".join(chr(33 + ((ord(c) - 33 + 47) % 94)) for c in "CTF{rot47_win}")
+    assert any("CTF{rot47_win}" in h.flags for h in decode_pipeline(rot47_s, matcher))
+    assert any("CTF{rev}" in h.flags for h in decode_pipeline("}ver{FTC", matcher))
+
+    # Affine (a=5, b=8)
+    aff = "".join(
+        chr(((5 * (ord(c) - 65) + 8) % 26) + 65) if "A" <= c <= "Z"
+        else (chr(((5 * (ord(c) - 97) + 8) % 26) + 97) if "a" <= c <= "z" else c)
+        for c in "CTF{affine}"
+    )
+    assert any("CTF{affine}" in h.flags for h in decode_pipeline(aff, matcher))
+
+    # Vigenere (standard multi-sentence English ciphertext)
+    vig_plain = (
+        "Cryptography competitions often include classical polyalphabetic substitution ciphers "
+        "where a short repeating keyword shifts each letter according to standard English frequencies. "
+        "Once you estimate the key length using index of coincidence, the secret flag is CTF{vigenere_ic_win}."
+    )
+    vkey = "secret"
+    vig_enc_chars = []
+    ki = 0
+    for ch in vig_plain:
+        s = ord(vkey[ki % len(vkey)]) - 97
+        if "a" <= ch <= "z":
+            vig_enc_chars.append(chr(((ord(ch) - 97 + s) % 26) + 97))
+            ki += 1
+        elif "A" <= ch <= "Z":
+            vig_enc_chars.append(chr(((ord(ch) - 65 + s) % 26) + 65))
+            ki += 1
+        else:
+            vig_enc_chars.append(ch)
+    vig_hits = solve_vigenere("".join(vig_enc_chars), matcher)
+    assert any(f.flag_candidate == "CTF{vigenere_ic_win}" for f in vig_hits)
+
+    # Known-prefix XOR crib (short text where frequency alone is noisy)
+    xkey = b"K9!z"
+    xplain = b"abcCTF{crib_ok}xyz"
+    xcipher = bytes(b ^ xkey[i % len(xkey)] for i, b in enumerate(xplain))
+    crib_hits = crib_xor_prefix(xcipher, "CTF", matcher)
+    assert any(f.flag_candidate == "CTF{crib_ok}" for f in crib_hits)
+
+
+def test_hardened_rsa_variants_pem_lcg_ecdsa_and_ecb() -> None:
+    matcher = FlagMatcher(prefix="CTF")
+
+    # 1. Prime modulus n
+    p_only = 100000000000000003
+    while not _is_probable_prime(p_only):
+        p_only += 2
+    m1 = int.from_bytes(b"CTF{p}", "big")
+    c1 = pow(m1, 65537, p_only)
+    assert any(f.flag_candidate == "CTF{p}" for f in solve_rsa_text(f"n={p_only}\ne=65537\nc={c1}", matcher))
+
+    # 2. Perfect square n = p^2
+    p_sq = 1000000007
+    n_sq = p_sq * p_sq
+    m2 = int.from_bytes(b"CTF{sq}", "big")
+    c2 = pow(m2, 65537, n_sq)
+    assert any(f.flag_candidate == "CTF{sq}" for f in solve_rsa_text(f"n={n_sq}\ne=65537\nc={c2}", matcher))
+
+    # 3. Leaked dp
+    p_dp, q_dp = 1000000007, 1500000001
+    n_dp = p_dp * q_dp
+    e_dp = 65537
+    d_dp = pow(e_dp, -1, (p_dp - 1) * (q_dp - 1))
+    dp = d_dp % (p_dp - 1)
+    m3 = int.from_bytes(b"CTF{dp}", "big")
+    c3 = pow(m3, e_dp, n_dp)
+    assert any(f.flag_candidate == "CTF{dp}" for f in solve_rsa_text(f"n={n_dp}\ne={e_dp}\ndp={dp}\nc={c3}", matcher))
+
+    # 4. Multi-prime RSA (4 small primes -> Pollard rho / trial division)
+    primes = [1000003, 1000033, 1000037, 1000039]
+    n_mp = 1
+    phi_mp = 1
+    for pr in primes:
+        n_mp *= pr
+        phi_mp *= pr - 1
+    m4 = int.from_bytes(b"CTF{mp}", "big")
+    c4 = pow(m4, 65537, n_mp)
+    assert any(f.flag_candidate == "CTF{mp}" for f in solve_rsa_text(f"n={n_mp}\ne=65537\nc={c4}", matcher))
+
+    # 5. PEM RSA public key parsing
+    def _der_int(v: int) -> bytes:
+        b = v.to_bytes((v.bit_length() + 8) // 8, "big")
+        return b"\x02" + bytes([len(b)]) + b
+
+    seq_body = _der_int(1 << 130 | 12345) + _der_int(65537)
+    der = b"\x30" + bytes([len(seq_body)]) + seq_body
+    pem = "-----BEGIN RSA PUBLIC KEY-----\n" + base64.b64encode(der).decode() + "\n-----END RSA PUBLIC KEY-----"
+    parsed_pem = parse_pem_rsa_pubkeys(pem)
+    assert parsed_pem == [((1 << 130) | 12345, 65537)]
+
+    # 6. LCG recovery
+    m_lcg, a_lcg, c_lcg = 2147483647, 1103515245, 12345
+    xs = [987654321]
+    for _ in range(6):
+        xs.append((a_lcg * xs[-1] + c_lcg) % m_lcg)
+    lcg_hits = solve_lcg_text("outputs = " + ", ".join(str(x) for x in xs[:-1]))
+    assert lcg_hits and lcg_hits[0].data["next"] == xs[-1]
+
+    # 7. ECDSA reused nonce
+    n_ec, k_ec, d_ec, r_ec, z1_ec, z2_ec = 1000000007, 424242, 777777, 123456, 111111, 222222
+    s1_ec = (pow(k_ec, -1, n_ec) * (z1_ec + r_ec * d_ec)) % n_ec
+    s2_ec = (pow(k_ec, -1, n_ec) * (z2_ec + r_ec * d_ec)) % n_ec
+    ec_hits = solve_ecdsa_nonce_reuse(f"n={n_ec} r={r_ec} s1={s1_ec} z1={z1_ec} s2={s2_ec} z2={z2_ec}")
+    assert ec_hits and int(ec_hits[0].data["d"]) == d_ec
+
+    # 8. AES-ECB duplicate block detection
+    blk = b"A" * 16
+    ecb_hex = (blk + b"B" * 16 + blk).hex()
+    assert detect_ecb_blocks(ecb_hex, "test")
