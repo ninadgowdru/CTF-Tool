@@ -259,13 +259,20 @@ def match_playbook(
             corpus_parts.append(json.dumps(art.metadata).lower())
     for f in findings:
         corpus_parts.append(f.title.lower())
-        corpus_parts.append(f.detail.lower())
+        if "high entropy payload" not in f.title.lower():
+            corpus_parts.append(f.detail.lower())
 
     corpus = "\n".join(corpus_parts)
     matched: list[TechniqueCard] = []
     for card in CURATED_PLAYBOOK:
-        if any(trig in corpus for trig in card.triggers):
-            matched.append(card)
+        for trig in card.triggers:
+            if len(trig) <= 4 and trig.isalpha():
+                if re.search(rf"\b{re.escape(trig)}\b", corpus):
+                    matched.append(card)
+                    break
+            elif trig in corpus:
+                matched.append(card)
+                break
     return matched
 
 

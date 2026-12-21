@@ -52,23 +52,31 @@ _ETH_RE = re.compile(r"\b0x[0-9a-fA-F]{40}\b")
 _BTC_RE = re.compile(r"\b(?:bc1[ac-hj-np-z02-9]{25,60}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b")
 _SSH_PUB_RE = re.compile(r"\b(ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp\d+)\s+[A-Za-z0-9+/=]{16,}(?:\s+([^\s\r\n]+))?")
 _PHONE_RE = re.compile(r"(?<![0-9])(\+[1-9]\d{6,14})\b")
+_MAC_BSSID_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
 
 _IFD0_TAGS = {
+    0x000B: "ProcessingSoftware",
+    0x010D: "DocumentName",
     0x010E: "ImageDescription",
     0x010F: "Make",
     0x0110: "Model",
     0x0131: "Software",
     0x0132: "DateTime",
     0x013B: "Artist",
+    0x013C: "HostComputer",
     0x8298: "Copyright",
 }
 
 _EXIF_TAGS = {
     0x9003: "DateTimeOriginal",
     0x9004: "DateTimeDigitized",
+    0x927C: "MakerNote",
     0x9286: "UserComment",
+    0xA420: "ImageUniqueID",
+    0xA430: "CameraOwnerName",
     0xA431: "BodySerialNumber",
     0xA434: "LensModel",
+    0xA435: "LensSerialNumber",
 }
 
 _GPS_TAGS = {
@@ -121,6 +129,13 @@ def _read_tiff_value(
         if raw.startswith(b"UNICODE\x00"):
             dec = "utf-16-le" if endian == "<" else "utf-16-be"
             return raw[8:].decode(dec, errors="replace").strip("\x00 ")
+        if len(raw) > 16 and any(b < 9 or b > 126 for b in raw[:16]):
+            ascii_runs = [
+                m.group(0).decode("ascii", errors="ignore").strip()
+                for m in re.finditer(rb"[\x20-\x7e]{4,}", raw)
+            ]
+            cleaned = [r for r in ascii_runs if r]
+            return " | ".join(cleaned[:10]) if cleaned else None
         return raw.decode("utf-8", errors="replace").strip("\x00 ")
     if ftype == 3:
         vals = struct.unpack(f"{endian}{count}H", raw)
@@ -237,6 +252,61 @@ def _parse_xmp_xml(raw_xml: str) -> dict[str, Any]:
     return out
 
 
+_IPTC_DATASET_TAGS = {
+    5: "iptc_object_name",
+    25: "iptc_keywords",
+    55: "iptc_date_created",
+    80: "iptc_byline",
+    90: "iptc_city",
+    92: "iptc_sublocation",
+    95: "iptc_state",
+    100: "iptc_country_code",
+    101: "iptc_country",
+    105: "iptc_headline",
+    115: "iptc_source",
+    116: "iptc_copyright",
+    120: "iptc_caption",
+}
+
+
+def _parse_iptc_app13(seg: bytes) -> dict[str, Any]:
+    """Parse Photoshop APP13 8BIM IPTC-IIM metadata records."""
+    out: dict[str, Any] = {}
+    idx = seg.find(b"8BIM\x04\x04")
+    if idx == -1:
+        return out
+    pos = idx + 6
+    if pos >= len(seg):
+        return out
+    name_len = seg[pos]
+    pos += 1 + name_len
+    if (1 + name_len) % 2 == 1:
+        pos += 1
+    if pos + 4 > len(seg):
+        return out
+    res_size = struct.unpack(">I", seg[pos : pos + 4])[0]
+    pos += 4
+    end = min(len(seg), pos + res_size)
+    while pos + 5 <= end:
+        if seg[pos] != 0x1C:
+            pos += 1
+            continue
+        rec, dataset = seg[pos + 1], seg[pos + 2]
+        dlen = struct.unpack(">H", seg[pos + 3 : pos + 5])[0]
+        pos += 5
+        if pos + dlen > end:
+            break
+        val = seg[pos : pos + dlen].decode("utf-8", errors="replace").strip("\x00 ")
+        pos += dlen
+        if rec == 2 and dataset in _IPTC_DATASET_TAGS and val:
+            key = _IPTC_DATASET_TAGS[dataset]
+            if key in out:
+                out[key] = f"{out[key]}, {val}"
+            else:
+                out[key] = val
+    return out
+
+
 def parse_jpeg_osint_metadata(data: bytes) -> dict[str, Any]:
     """Parse JPEG EXIF IFDs, GPS coordinates, XMP XML, thumbnail info, and COM comments."""
     meta: dict[str, Any] = {}
@@ -271,6 +341,8 @@ def parse_jpeg_osint_metadata(data: bytes) -> dict[str, Any]:
         elif marker == 0xE1 and (b"<x:xmpmeta" in seg or b"http://ns.adobe.com/xap/1.0/" in seg):
             xmp_str = seg.decode("utf-8", errors="replace")
             meta.update(_parse_xmp_xml(xmp_str))
+        elif marker == 0xED and b"8BIM" in seg:
+            meta.update(_parse_iptc_app13(seg))
 
     if comments:
         meta["jpeg_comments"] = comments
@@ -495,6 +567,7 @@ def extract_osint_entities(text: str, matcher: FlagMatcher, source: str) -> list
     eth = sorted(set(_ETH_RE.findall(text)))[:8]
     btc = sorted(set(_BTC_RE.findall(text)))[:8]
     phones = sorted(set(_PHONE_RE.findall(text)))[:10]
+    macs = sorted({m.lower() for m in _MAC_BSSID_RE.findall(text) if m.lower() not in {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "00-00-00-00-00-00"}})[:10]
     w3w = sorted(set(_W3W_RE.findall(text)))[:8]
     plus_codes = sorted(set(_PLUS_CODE_RE.findall(text)))[:8]
     mgrs_hits = sorted(set(_MGRS_RE.findall(text)))[:8]
@@ -509,6 +582,8 @@ def extract_osint_entities(text: str, matcher: FlagMatcher, source: str) -> list
         findings.append(Finding(plugin="osint", title="IPv4 addresses extracted", detail=f"[{source}] {', '.join(ips)}", confidence="info", data={"ips": ips}))
     if phones:
         findings.append(Finding(plugin="osint", title="International phone numbers extracted", detail=f"[{source}] {', '.join(phones)}", confidence="info", data={"phones": phones}))
+    if macs:
+        findings.append(Finding(plugin="osint", title="MAC / BSSID addresses detected (WiGLE pivot)", detail=f"[{source}] {', '.join(macs)} -> https://wigle.net/", confidence="medium", data={"bssids": macs}))
     if eth or btc:
         findings.append(Finding(plugin="osint", title="Blockchain addresses detected", detail=f"[{source}] ETH={eth} BTC={btc}", confidence="info", data={"eth": eth, "btc": btc}))
     if w3w:
@@ -734,7 +809,7 @@ def inspect_git_repo(repo_dir: Path, matcher: FlagMatcher) -> list[Finding]:
     return findings
 
 
-def _fetch_json(url: str) -> Any:
+def _fetch_json(url: str, timeout: int = 10) -> Any:
     req = urllib.request.Request(
         url,
         headers={
@@ -742,7 +817,7 @@ def _fetch_json(url: str) -> Any:
             "Accept": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=7) as resp:  # noqa: S310
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
@@ -886,6 +961,99 @@ def passive_network_osint(
     return findings, notes
 
 
+def passive_geo_to_ip_osint(
+    lat: float,
+    lon: float,
+    matcher: FlagMatcher,
+) -> tuple[list[Finding], list[str]]:
+    """Reverse-geocode (lat, lon) via Nominatim, find nearby venue/webcam websites via Overpass, and resolve their IPs."""
+    findings: list[Finding] = []
+    notes: list[str] = []
+    city_name = ""
+    country_code = ""
+
+    # 1. OpenStreetMap Nominatim Reverse Geocode
+    try:
+        nom = _fetch_json(
+            f"https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={lat}&lon={lon}&zoom=18&addressdetails=1"
+        )
+        if isinstance(nom, dict) and nom.get("display_name"):
+            addr = nom.get("address", {}) if isinstance(nom.get("address"), dict) else {}
+            city_name = str(addr.get("city") or addr.get("town") or addr.get("village") or addr.get("county") or "")
+            country_code = str(addr.get("country_code") or "").upper()
+            shodan_q = f'city:"{city_name}" country:"{country_code}" webcam' if city_name and country_code else ""
+            findings.append(
+                Finding(
+                    plugin="osint",
+                    title=f"Reverse geocode ({lat}, {lon})",
+                    detail=f"{nom['display_name']}" + (f" | Shodan query: {shodan_q}" if shodan_q else ""),
+                    confidence="high",
+                    data={"address": addr, "display_name": nom["display_name"], "shodan_query": shodan_q},
+                )
+            )
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        notes.append(f"Nominatim reverse geocode failed: {exc}")
+
+    # 2. Overpass API nearby POIs with websites / surveillance tags -> resolve domain to IP
+    overpass_q = (
+        f"[out:json][timeout:10];("
+        f'node(around:150,{lat},{lon})["website"];'
+        f'way(around:150,{lat},{lon})["website"];'
+        f'node(around:150,{lat},{lon})["contact:website"];'
+        f'node(around:150,{lat},{lon})["man_made"="surveillance"];'
+        f");out center 15;"
+    )
+    try:
+        url = "https://overpass-api.de/api/interpreter?data=" + urllib.parse.quote(overpass_q)
+        ov = _fetch_json(url, timeout=15)
+        domains_seen: list[str] = []
+        poi_summaries: list[str] = []
+        for elem in ov.get("elements", [])[:15]:
+            tags = elem.get("tags", {}) if isinstance(elem, dict) else {}
+            name = tags.get("name", tags.get("operator", "POI"))
+            site = tags.get("website") or tags.get("contact:website")
+            if site:
+                host = urllib.parse.urlparse(site if "://" in site else f"https://{site}").hostname
+                if host and host not in domains_seen:
+                    domains_seen.append(host)
+                    poi_summaries.append(f"{name} ({host})")
+            elif tags.get("man_made") == "surveillance":
+                poi_summaries.append(f"Surveillance node: {name}")
+
+        if poi_summaries:
+            findings.append(
+                Finding(
+                    plugin="osint",
+                    title=f"Nearby OSM venues/surveillance near ({lat}, {lon})",
+                    detail=", ".join(poi_summaries[:8]),
+                    confidence="medium",
+                    data={"nearby_domains": domains_seen, "pois": poi_summaries},
+                )
+            )
+
+        for dom in domains_seen[:4]:
+            for rtype in ("A", "AAAA"):
+                try:
+                    res = _fetch_json(f"https://dns.google/resolve?name={urllib.parse.quote(dom)}&type={rtype}")
+                    ips = [str(a.get("data", "")) for a in res.get("Answer", []) if a.get("data")]
+                    if ips:
+                        findings.append(
+                            Finding(
+                                plugin="osint",
+                                title=f"Location-linked domain IP ({dom} {rtype})",
+                                detail=f"{dom} -> {', '.join(ips[:5])}",
+                                confidence="medium",
+                                data={"domain": dom, "rtype": rtype, "ips": ips},
+                            )
+                        )
+                except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+                    pass
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        notes.append(f"Overpass nearby POI lookup failed: {exc}")
+
+    return findings, notes
+
+
 class OsintPlugin(BasePlugin):
     """Comprehensive OSINT analyzer across images, docs, emails, geo formats, Snowflakes/UUIDv1, Git, and passive DNS/RDAP/CT/Wayback."""
 
@@ -967,6 +1135,24 @@ class OsintPlugin(BasePlugin):
                                 data=thumb,
                             )
                         )
+                        # Inspect embedded thumbnail payload for flags/nested metadata
+                        t_off = int(thumb["offset"])
+                        t_len = int(thumb["length"])
+                        exif_idx = raw.find(b"Exif\x00\x00")
+                        if exif_idx != -1:
+                            t_base = exif_idx + 6
+                            t_blob = raw[t_base + t_off : t_base + t_off + t_len]
+                            for t_flag in matcher.find_flags_bytes(t_blob):
+                                findings.append(
+                                    Finding(
+                                        plugin=self.name,
+                                        title="Flag found in EXIF thumbnail bytes",
+                                        detail=f"{artifact.path.name}: `{t_flag}`",
+                                        confidence="high",
+                                        flag_candidate=t_flag,
+                                        artifact_path=str(artifact.path),
+                                    )
+                                )
                     findings.extend(_check_base64_in_metadata(img_meta, matcher, artifact.path.name))
 
             elif "PDF" in artifact.magic_type or artifact.path.suffix.lower() in {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp"}:
@@ -1024,6 +1210,39 @@ class OsintPlugin(BasePlugin):
                 net_findings, net_notes = passive_network_osint(domain, handle, matcher)
                 findings.extend(net_findings)
                 notes.extend(net_notes)
+
+        # Collect recovered coordinates for location-to-IP / Shodan / SunCalc pivots
+        geo_pairs: list[tuple[float, float]] = []
+        for f in findings:
+            if "decimal_gps" in f.data and isinstance(f.data["decimal_gps"], tuple):
+                pair = f.data["decimal_gps"]
+                if pair not in geo_pairs:
+                    geo_pairs.append(pair)
+            elif "lat" in f.data and "lon" in f.data:
+                pair = (float(f.data["lat"]), float(f.data["lon"]))
+                if pair not in geo_pairs:
+                    geo_pairs.append(pair)
+
+        if geo_pairs:
+            lat0, lon0 = geo_pairs[0]
+            findings.append(
+                Finding(
+                    plugin=self.name,
+                    title="Geolocation-to-Infrastructure OSINT pivots",
+                    detail=(
+                        f"Coords ({lat0}, {lon0}) | SunCalc: https://www.suncalc.org/#/{lat0},{lon0},16/ | "
+                        f"Overpass: https://overpass-turbo.eu/ | Shodan/Censys: filter by reverse-geocoded city/country + port:80,554,8080"
+                    ),
+                    confidence="info",
+                    data={"lat": lat0, "lon": lon0},
+                )
+            )
+            if ctx.allow_network:
+                g_findings, g_notes = passive_geo_to_ip_osint(lat0, lon0, matcher)
+                findings.extend(g_findings)
+                notes.extend(g_notes)
+            else:
+                notes.append("GPS coordinates detected; pass --allow-network for Nominatim reverse-geocode + Overpass nearby domain/IP resolution")
 
         return PluginResult(
             plugin_name=self.name,

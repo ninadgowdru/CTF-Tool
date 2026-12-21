@@ -249,3 +249,34 @@ def test_eml_pdf_utf16_docx_comments_and_multi_geo(tmp_path: Path) -> None:
     assert "MGRS grid coordinates detected" in m_titles
     assert "SSH public key detected" in m_titles
     assert "International phone numbers extracted" in m_titles
+
+
+def test_iptc_app13_makernote_and_bssid(tmp_path: Path) -> None:
+    # Build JPEG with APP13 8BIM IPTC (City=Milan, Country=Italy) + APP1 EXIF MakerNote + BSSID in comment
+    iptc_recs = (
+        b"\x1c\x02\x5a" + struct.pack(">H", 5) + b"Milan"
+        + b"\x1c\x02\x65" + struct.pack(">H", 5) + b"Italy"
+    )
+    app13_body = b"Photoshop 3.0\x008BIM\x04\x04\x00\x00" + struct.pack(">I", len(iptc_recs)) + iptc_recs
+    app13 = b"\xff\xed" + struct.pack(">H", len(app13_body) + 2) + app13_body
+
+    # EXIF with MakerNote containing ASCII camera ID & BSSID
+    maker = b"\x00\x01\x02\x03CAM_HOST_01 00:11:22:33:44:55\x00"
+    tiff = bytearray(b"II*\x00\x08\x00\x00\x00")
+    # IFD0: 1 entry ExifIFD pointer (0x8769) at offset 26
+    ifd0 = struct.pack("<H", 1) + struct.pack("<HHII", 0x8769, 4, 1, 26) + struct.pack("<I", 0)
+    # ExifIFD at 26: 1 entry MakerNote (0x927C, type=7) at offset 44
+    exif_ifd = struct.pack("<H", 1) + struct.pack("<HHII", 0x927C, 7, len(maker), 44) + struct.pack("<I", 0)
+    tiff_bytes = bytes(tiff) + ifd0 + exif_ifd + maker
+    app1 = b"\xff\xe1" + struct.pack(">H", len(tiff_bytes) + 8) + b"Exif\x00\x00" + tiff_bytes
+
+    jpg = tmp_path / "cctv.jpg"
+    jpg.write_bytes(b"\xff\xd8" + app1 + app13 + b"\xff\xd9")
+
+    meta = parse_jpeg_osint_metadata(jpg.read_bytes())
+    assert meta["iptc_city"] == "Milan"
+    assert meta["iptc_country"] == "Italy"
+    assert "CAM_HOST_01 00:11:22:33:44:55" in meta["MakerNote"]
+
+    bssid_findings = extract_osint_entities("AP BSSID aa:bb:cc:dd:ee:ff", FlagMatcher(), "wifi.txt")
+    assert any("WiGLE pivot" in f.title for f in bssid_findings)
