@@ -12,7 +12,12 @@ from pathlib import Path
 from ctf_tool.core.flag import FlagMatcher
 from ctf_tool.core.models import ChallengeContext
 from ctf_tool.core.triage import triage_file
-from ctf_tool.plugins.pwn import PwnPlugin, check_elf_mitigations
+from ctf_tool.plugins.pwn import (
+    PwnPlugin,
+    audit_c_source,
+    check_elf_mitigations,
+    check_pe_mitigations,
+)
 from ctf_tool.plugins.rev import (
     RevPlugin,
     extract_byte_arrays,
@@ -116,7 +121,7 @@ def test_rev_and_pwn_on_elf64(tmp_path: Path) -> None:
     rev_res = RevPlugin().run(ctx)
     pwn_res = PwnPlugin().run(ctx)
     assert rev_res.ran and rev_res.findings
-    assert pwn_res.ran and len(pwn_res.findings) == 2
+    assert pwn_res.ran and len(pwn_res.findings) >= 2
 
 
 def test_rev_pyc_java_wasm_dex_apk_and_dotnet(tmp_path: Path) -> None:
@@ -248,3 +253,97 @@ def test_rev_pyinstaller_add_rol_lua_hermes_and_godot() -> None:
         + gd_script
     )
     assert any(f.flag_candidate == "CTF{godot_pck_ok}" for f in inspect_godot_pck(gdpc, matcher, "game.pck"))
+
+
+def test_pwn_elf_cet_fortify_rpath_pe_and_c_audit(tmp_path: Path) -> None:
+    # 1. ELF64 with PT_INTERP, DT_RUNPATH=/tmp/bad, DT_NEEDED=libc.so.6, __printf_chk (FORTIFY), CET (IBT+SHSTK)
+    shstrtab = b"\x00.shstrtab\x00.dynstr\x00.note.gnu.property\x00"
+    dynstr = b"\x00__stack_chk_fail\x00__printf_chk\x00libc.so.6\x00/tmp/bad\x00gets\x00"
+    interp_bytes = b"/lib64/ld-linux-x86-64.so.2\x00"
+    # Note property: namesz=4 ("GNU\x00"), descsz=12 (pr_type=0xc0000002, pr_datasz=4, feat=3 [IBT|SHSTK]), type=5
+    note_prop = struct.pack("<III", 4, 12, 5) + b"GNU\x00" + struct.pack("<III", 0xC0000002, 4, 3)
+
+    off_libc = dynstr.index(b"libc.so.6")
+    off_rpath = dynstr.index(b"/tmp/bad")
+    dyn_entries = (
+        struct.pack("<qQ", 1, off_libc)     # DT_NEEDED
+        + struct.pack("<qQ", 29, off_rpath) # DT_RUNPATH
+        + struct.pack("<qQ", 24, 1)         # DT_BIND_NOW
+        + struct.pack("<qQ", 0, 0)
+    )
+
+    ph_off = 64
+    ph_num = 4
+    interp_off = ph_off + 56 * ph_num
+    dyn_off = interp_off + len(interp_bytes)
+    shstr_off = dyn_off + len(dyn_entries)
+    dynstr_off = shstr_off + len(shstrtab)
+    note_off = dynstr_off + len(dynstr)
+    sh_off = note_off + len(note_prop)
+
+    ehdr = (
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+        + struct.pack("<HHIQQQIHHHHHH", 3, 0x3E, 1, 0x1000, ph_off, sh_off, 0, 64, 56, ph_num, 64, 4, 1)
+    )
+    ph_stack = struct.pack("<IIQQQQQQ", 0x6474E551, 6, 0, 0, 0, 0, 0, 0)
+    ph_relro = struct.pack("<IIQQQQQQ", 0x6474E552, 4, 0, 0, 0, 0, 0, 0)
+    ph_interp = struct.pack("<IIQQQQQQ", 3, 4, interp_off, 0, 0, len(interp_bytes), len(interp_bytes), 1)
+    ph_dyn = struct.pack("<IIQQQQQQ", 2, 6, dyn_off, 0, 0, len(dyn_entries), len(dyn_entries), 8)
+
+    def sh64(name_idx: int, stype: int, off: int, sz: int) -> bytes:
+        return struct.pack("<IIQQQQIIQQ", name_idx, stype, 0, 0, off, sz, 0, 0, 1, 0)
+
+    blob = (
+        ehdr + ph_stack + ph_relro + ph_interp + ph_dyn
+        + interp_bytes + dyn_entries + shstrtab + dynstr + note_prop
+        + sh64(0, 0, 0, 0)
+        + sh64(1, 3, shstr_off, len(shstrtab))
+        + sh64(11, 3, dynstr_off, len(dynstr))
+        + sh64(19, 7, note_off, len(note_prop))
+    )
+    elf_p = tmp_path / "hardened"
+    elf_p.write_bytes(blob)
+    info = check_elf_mitigations(elf_p)
+    assert info is not None
+    assert info["fortify"] is True
+    assert info["cet_ibt"] is True and info["cet_shstk"] is True
+    assert info["interp"] == "/lib64/ld-linux-x86-64.so.2"
+    assert "libc.so.6" in info["needed_libs"]
+    assert "/tmp/bad" in info["runpath"]
+
+    # 2. PE32+ DllCharacteristics (ASLR + HighEntropy + DEP + CFG) + /GS cookie
+    pe = bytearray(b"MZ" + b"\x00" * 0x3A + struct.pack("<I", 0x80))
+    pe += b"\x00" * (0x80 - len(pe))
+    pe += b"PE\x00\x00" + struct.pack("<HHIIIHH", 0x8664, 0, 0, 0, 0, 0xF0, 0)
+    opt = bytearray(0xF0)
+    struct.pack_into("<H", opt, 0, 0x20B)
+    struct.pack_into("<H", opt, 0x46, 0x0040 | 0x0020 | 0x0100 | 0x4000)
+    pe += opt + b"__security_cookie\x00"
+    pe_p = tmp_path / "winapp.exe"
+    pe_p.write_bytes(bytes(pe))
+    pe_info = check_pe_mitigations(pe_p)
+    assert pe_info is not None
+    assert pe_info["aslr"] and pe_info["high_entropy_va"] and pe_info["dep_nx"] and pe_info["cfg"] and pe_info["gs_cookie"]
+
+    # 3. C source security audit
+    c_src = (
+        "#include <stdio.h>\n"
+        "int main() {\n"
+        "  char buf[32];\n"
+        "  gets(buf);\n"
+        "  printf(buf);\n"
+        "  system(buf);\n"
+        "  return 0;\n"
+        "}\n"
+    )
+    c_file = tmp_path / "chall.c"
+    c_file.write_text(c_src, encoding="utf-8")
+    c_findings = audit_c_source(c_src, "chall.c")
+    titles = {f.title for f in c_findings}
+    assert "Unbounded gets() usage" in titles
+    assert "Potential non-constant format string in printf/fprintf/syslog" in titles
+    assert "Shell invocation via system()/popen()" in titles
+
+    art, _ = triage_file(c_file, FlagMatcher())
+    res = PwnPlugin().run(ChallengeContext(files=[c_file], artifacts=[art]))
+    assert len(res.findings) >= 3
