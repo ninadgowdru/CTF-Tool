@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import dis
 import marshal
 import re
 import struct
 import types
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -171,6 +173,40 @@ def _scan_xor_and_crib(
                     )
                     if len(findings) >= 8:
                         return findings
+
+    # 4. On compact byte/int arrays (<= 256 bytes), test ADD/SUB and bit rotations (ROL/ROR 1..7)
+    if len(blob) <= 256:
+        for k in range(1, 256):
+            dec_sub = bytes((b - k) & 0xFF for b in blob)
+            for fl in matcher.find_flags_bytes(dec_sub):
+                if fl not in seen_flags and _is_plausible_xored_flag(fl, strict_prefix=prefix is None):
+                    seen_flags.add(fl)
+                    findings.append(
+                        Finding(
+                            plugin="rev",
+                            title=f"Byte-shift (-{k}/+{256-k}) flag in {source}",
+                            detail=f"`{fl}`",
+                            confidence="high",
+                            flag_candidate=fl,
+                        )
+                    )
+        for rot in range(1, 8):
+            for label, dec_rot in (
+                (f"ror({rot})", bytes(((b >> rot) | (b << (8 - rot))) & 0xFF for b in blob)),
+                (f"rol({rot})", bytes(((b << rot) | (b >> (8 - rot))) & 0xFF for b in blob)),
+            ):
+                for fl in matcher.find_flags_bytes(dec_rot):
+                    if fl not in seen_flags and _is_plausible_xored_flag(fl, strict_prefix=prefix is None):
+                        seen_flags.add(fl)
+                        findings.append(
+                            Finding(
+                                plugin="rev",
+                                title=f"Bit-rotation ({label}) flag in {source}",
+                                detail=f"`{fl}`",
+                                confidence="high",
+                                flag_candidate=fl,
+                            )
+                        )
     return findings
 
 
@@ -577,13 +613,26 @@ def inspect_pyc(data: bytes, matcher: FlagMatcher, source: str, prefix: str | No
                 int_lists.append(bytes(c))
 
     _walk(code_obj)
+
+    # Inspect bytecode instructions for key operations (XOR/ADD/SUB/compare/imports)
+    op_signals: list[str] = []
+    try:
+        for instr in dis.get_instructions(code_obj):
+            if instr.opname in ("COMPARE_OP", "BINARY_OP", "BINARY_XOR", "BINARY_ADD", "BINARY_SUBTRACT", "BINARY_LSHIFT", "BINARY_RSHIFT"):
+                rep = f"{instr.opname}({instr.argrepr})" if instr.argrepr else instr.opname
+                if rep not in op_signals and len(op_signals) < 10:
+                    op_signals.append(rep)
+    except Exception:
+        pass
+
     findings.append(
         Finding(
             plugin="rev",
             title=f"Python bytecode unpacked ({py_ver})",
-            detail=f"{source}: {len(consts_str)} string consts, {len(byte_consts) + len(int_lists)} byte arrays, names={names[:10]}",
+            detail=f"{source}: {len(consts_str)} string consts, {len(byte_consts) + len(int_lists)} byte arrays, names={names[:10]}"
+            + (f", ops={op_signals[:6]}" if op_signals else ""),
             confidence="info",
-            data={"py_version": py_ver, "strings": consts_str[:25], "names": names[:30]},
+            data={"py_version": py_ver, "strings": consts_str[:25], "names": names[:30], "ops": op_signals},
         )
     )
     for fl in matcher.find_flags("\n".join(consts_str)):
@@ -598,6 +647,149 @@ def inspect_pyc(data: bytes, matcher: FlagMatcher, source: str, prefix: str | No
         )
     for blob in byte_consts + int_lists:
         findings.extend(_scan_xor_and_crib(blob, matcher, f"{source} .pyc const", prefix=prefix))
+    return findings
+
+
+def inspect_pyinstaller(data: bytes, matcher: FlagMatcher, source: str, prefix: str | None = None) -> list[Finding]:
+    """Unpack PyInstaller CArchive TOC and inspect bundled script code objects."""
+    cookie_magic = b"MEI\x0c\x0b\x0a\x0b\x0e"
+    pos = data.rfind(cookie_magic)
+    if pos == -1:
+        return []
+
+    # Try PyInstaller v2.1+ cookie (88 bytes) then v2.0 cookie (24 bytes)
+    pkg_len = toc_off = toc_len = pyver = 0
+    if pos + 88 <= len(data):
+        _, pkg_len, toc_off, toc_len, pyver = struct.unpack(">8sIIII", data[pos : pos + 24])
+    elif pos + 24 <= len(data):
+        _, pkg_len, toc_off, toc_len, pyver = struct.unpack(">8sIIII", data[pos : pos + 24])
+    else:
+        return []
+
+    cookie_end = pos + (88 if pos + 88 <= len(data) else 24)
+    pkg_start = cookie_end - pkg_len
+    if pkg_start < 0 or toc_off + toc_len > pkg_len:
+        return []
+
+    abs_toc = pkg_start + toc_off
+    toc_end = abs_toc + toc_len
+    entries: list[str] = []
+    findings: list[Finding] = []
+    p = abs_toc
+
+    while p + 18 <= toc_end:
+        entry_len, dpos, dlen, ulen, cmprs, typecd = struct.unpack(">IIIIBc", data[p : p + 18])
+        if entry_len < 19 or p + entry_len > toc_end:
+            break
+        name = data[p + 18 : p + entry_len].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        p += entry_len
+        entries.append(f"{name}({typecd.decode('ascii', errors='replace')})")
+        # 's' = entry-point Python script (marshaled code object without .pyc header)
+        if typecd in (b"s", b"m", b"M") and pkg_start + dpos + dlen <= len(data):
+            blob = data[pkg_start + dpos : pkg_start + dpos + dlen]
+            if cmprs:
+                try:
+                    blob = zlib.decompress(blob)
+                except zlib.error:
+                    continue
+            # Wrap raw marshaled code object with dummy 16-byte .pyc header if needed
+            if not (len(blob) >= 16 and blob[2:4] == b"\x0d\x0a"):
+                blob = struct.pack("<H", 3495) + b"\x0d\x0a" + b"\x00" * 12 + blob
+            findings.extend(inspect_pyc(blob, matcher, f"{source}:{name}", prefix=prefix))
+
+    findings.insert(
+        0,
+        Finding(
+            plugin="rev",
+            title="PyInstaller CArchive unpacked",
+            detail=f"{source}: pyver={pyver}, entries={len(entries)} ({', '.join(entries[:10])})",
+            confidence="medium",
+            data={"entries": entries[:40]},
+        ),
+    )
+    return findings
+
+
+def inspect_lua(data: bytes, matcher: FlagMatcher, source: str) -> list[Finding]:
+    """Inspect Lua compiled bytecode (.luac) version and embedded string constants."""
+    if len(data) < 12 or not data.startswith(b"\x1bLua"):
+        return []
+    ver_byte = data[4]
+    ver = f"{ver_byte >> 4}.{ver_byte & 0xF}"
+    strings = [m.group(0).decode("ascii", errors="ignore") for m in re.finditer(rb"[\x20-\x7e]{4,}", data[6:])]
+    findings: list[Finding] = [
+        Finding(
+            plugin="rev",
+            title=f"Lua {ver} bytecode detected",
+            detail=f"{source}: {len(strings)} printable constants",
+            confidence="info",
+            data={"strings_preview": strings[:20]},
+        )
+    ]
+    for fl in matcher.find_flags("\n".join(strings)):
+        findings.append(Finding(plugin="rev", title="Flag found in Lua bytecode", detail=f"{source}: `{fl}`", confidence="high", flag_candidate=fl))
+    return findings
+
+
+def inspect_hermes(data: bytes, matcher: FlagMatcher, source: str) -> list[Finding]:
+    """Inspect React Native Hermes bytecode bundle header and string constants."""
+    if len(data) < 32 or not data.startswith(b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f"):
+        return []
+    hver = struct.unpack("<I", data[8:12])[0]
+    strings = [m.group(0).decode("ascii", errors="ignore") for m in re.finditer(rb"[\x20-\x7e]{5,}", data[32:])]
+    findings: list[Finding] = [
+        Finding(
+            plugin="rev",
+            title=f"React Native Hermes bytecode (version {hver})",
+            detail=f"{source}: {len(strings)} printable strings (use `hermes-dec` for full JS recovery)",
+            confidence="info",
+            data={"hermes_version": hver, "strings_preview": strings[:20]},
+        )
+    ]
+    for fl in matcher.find_flags("\n".join(strings)):
+        findings.append(Finding(plugin="rev", title="Flag found in Hermes bytecode", detail=f"{source}: `{fl}`", confidence="high", flag_candidate=fl))
+    return findings
+
+
+def inspect_godot_pck(data: bytes, matcher: FlagMatcher, source: str) -> list[Finding]:
+    """Parse Godot Engine .pck (GDPC) resource archive table and scan scripts for flags."""
+    if len(data) < 20 or not data.startswith(b"GDPC"):
+        return []
+    fmt_ver, maj, min_v, patch = struct.unpack("<IIII", data[4:20])
+    # File count sits after 16 reserved uint32s (offset 84) in GDPC v1/v2
+    pos = 84
+    if pos + 4 > len(data):
+        return []
+    file_count = struct.unpack("<I", data[pos : pos + 4])[0]
+    pos += 4
+    files: list[str] = []
+    findings: list[Finding] = []
+    for _ in range(min(file_count, 500)):
+        if pos + 4 > len(data):
+            break
+        plen = struct.unpack("<I", data[pos : pos + 4])[0]
+        pos += 4
+        if plen > 512 or pos + plen + 32 > len(data):
+            break
+        fpath = data[pos : pos + plen].decode("utf-8", errors="ignore").rstrip("\x00")
+        pos += plen
+        off, sz = struct.unpack("<QQ", data[pos : pos + 16])
+        pos += 32  # off(8) + sz(8) + md5(16)
+        files.append(fpath)
+        if fpath.endswith((".gd", ".tscn", ".tres", ".txt", ".json")) and off + sz <= len(data) and sz <= 131_072:
+            for fl in matcher.find_flags_bytes(data[off : off + sz]):
+                findings.append(Finding(plugin="rev", title=f"Flag in Godot asset ({fpath})", detail=f"`{fl}`", confidence="high", flag_candidate=fl))
+
+    findings.insert(
+        0,
+        Finding(
+            plugin="rev",
+            title=f"Godot resource pack (GDPC v{fmt_ver}, engine {maj}.{min_v}.{patch})",
+            detail=f"{source}: {file_count} files ({', '.join(files[:10])})",
+            confidence="info",
+            data={"files": files[:40]},
+        ),
+    )
     return findings
 
 
@@ -749,17 +941,37 @@ def _inspect_zip_bytecode(path: Path, matcher: FlagMatcher) -> list[Finding]:
         names = zf.namelist()
         if "AndroidManifest.xml" in names or any(n.endswith(".dex") for n in names):
             native_libs = [n for n in names if n.startswith("lib/") and n.endswith(".so")]
+            assets = [n for n in names if n.startswith("assets/")]
             findings.append(
                 Finding(
                     plugin="rev",
                     title="Android APK package detected",
-                    detail=f"{path.name}: native .so libs={native_libs[:8]}",
+                    detail=f"{path.name}: native .so libs={native_libs[:8]}, assets={assets[:8]}",
                     confidence="info",
                     artifact_path=str(path),
                 )
             )
             for dex_name in [n for n in names if n.endswith(".dex")][:4]:
                 findings.extend(inspect_dex(zf.read(dex_name), matcher, f"{path.name}:{dex_name}"))
+            for asset_name in assets[:15]:
+                ablob = zf.read(asset_name)
+                if ablob.startswith(b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f"):
+                    findings.extend(inspect_hermes(ablob, matcher, f"{path.name}:{asset_name}"))
+                elif len(ablob) <= 131_072:
+                    for fl in matcher.find_flags_bytes(ablob):
+                        findings.append(Finding(plugin="rev", title=f"Flag found in APK asset ({asset_name})", detail=f"`{fl}`", confidence="high", flag_candidate=fl))
+            for so_name in native_libs[:6]:
+                so_blob = zf.read(so_name)
+                so_elf = parse_elf_metadata(so_blob)
+                if so_elf:
+                    findings.append(
+                        Finding(
+                            plugin="rev",
+                            title=f"APK native library ({so_name})",
+                            detail=f"arch={so_elf['arch']}, jni_syms={[s for s in so_elf['symbols'] if 'Java_' in str(s)][:8]}",
+                            confidence="info",
+                        )
+                    )
         elif any(n.endswith(".class") for n in names):
             for cls_name in [n for n in names if n.endswith(".class")][:25]:
                 findings.extend(inspect_java_class(zf.read(cls_name), matcher, f"{path.name}:{cls_name}"))
@@ -829,7 +1041,8 @@ def _inspect_native_binary(
     if b"UPX!" in data or b"UPX0" in data:
         runtimes.append("UPX packed (unpack with `upx -d`)")
     if b"MEI\x0c\x0b\x0a\x0b\x0e" in data or b"PYZ\x00" in data:
-        runtimes.append("PyInstaller bundle (extract with `pyinstxtractor`)")
+        runtimes.append("PyInstaller bundle")
+        findings.extend(inspect_pyinstaller(data, matcher, path.name, prefix=prefix))
     if b"Go buildinf:" in data or b".gopclntab" in data:
         runtimes.append("Go binary")
     if b"rustc/" in data or b".rustc" in data:
@@ -844,6 +1057,40 @@ def _inspect_native_binary(
                 artifact_path=str(path),
             )
         )
+
+    # Anti-debug & Go/Rust symbol highlights
+    sym_source = elf.get("symbols", []) if elf else []  # type: ignore[union-attr]
+    anti_dbg = [s for s in sym_source if s in ("ptrace", "IsDebuggerPresent", "CheckRemoteDebuggerPresent", "NtQueryInformationProcess")]
+    if anti_dbg or any(tok in data for tok in (b"IsDebuggerPresent", b"CheckRemoteDebuggerPresent")):
+        found_ad = anti_dbg or [tok.decode() for tok in (b"IsDebuggerPresent", b"CheckRemoteDebuggerPresent") if tok in data]
+        findings.append(
+            Finding(
+                plugin="rev",
+                title="Anti-debugging API references detected",
+                detail=f"{path.name}: {', '.join(found_ad)}",
+                confidence="medium",
+                artifact_path=str(path),
+            )
+        )
+
+    # Check PE overlay (data appended past end of last section)
+    if sec_details and not elf:
+        max_end = max((int(s["offset"]) + int(s["size"]) for s in sec_details), default=0)
+        if 0 < max_end < len(data) and (len(data) - max_end) >= 16:
+            overlay = data[max_end:]
+            findings.append(
+                Finding(
+                    plugin="rev",
+                    title="PE overlay data detected",
+                    detail=f"{path.name}: {len(overlay)} bytes appended past last section",
+                    confidence="medium",
+                    artifact_path=str(path),
+                )
+            )
+            if overlay.startswith(b"GDPC"):
+                findings.extend(inspect_godot_pck(overlay, matcher, f"{path.name}:overlay"))
+            elif len(overlay) <= 65_536:
+                findings.extend(_scan_xor_and_crib(overlay, matcher, f"{path.name}:overlay", prefix=prefix))
 
     if b"BSJB" in data:
         findings.extend(inspect_dotnet_metadata(data, matcher, path.name))
@@ -897,8 +1144,11 @@ class RevPlugin(BasePlugin):
         if ctx.text:
             return True
         return any(
-            any(tok in a.magic_type for tok in ("ELF", "PE/", "Mach-O", "Python bytecode", "Java .class", "WebAssembly", "Android DEX", "ZIP"))
-            or a.path.suffix.lower() in {".c", ".cpp", ".py", ".s", ".asm", ".apk", ".jar", ".pyc", ".wasm", ".dex", ".class"}
+            any(
+                tok in a.magic_type
+                for tok in ("ELF", "PE/", "Mach-O", "Python bytecode", "Java .class", "WebAssembly", "Android DEX", "Lua bytecode", "Hermes bytecode", "Godot", "ZIP")
+            )
+            or a.path.suffix.lower() in {".c", ".cpp", ".py", ".s", ".asm", ".apk", ".jar", ".pyc", ".wasm", ".dex", ".class", ".luac", ".pck"}
             for a in ctx.artifacts
         )
 
@@ -922,6 +1172,12 @@ class RevPlugin(BasePlugin):
                 findings.extend(inspect_wasm(artifact.path.read_bytes(), matcher, artifact.path.name, prefix=ctx.flag_prefix))
             elif "Android DEX" in mtype or sfx == ".dex":
                 findings.extend(inspect_dex(artifact.path.read_bytes(), matcher, artifact.path.name))
+            elif "Lua bytecode" in mtype or sfx == ".luac":
+                findings.extend(inspect_lua(artifact.path.read_bytes(), matcher, artifact.path.name))
+            elif "Hermes bytecode" in mtype:
+                findings.extend(inspect_hermes(artifact.path.read_bytes(), matcher, artifact.path.name))
+            elif "Godot" in mtype or sfx == ".pck":
+                findings.extend(inspect_godot_pck(artifact.path.read_bytes(), matcher, artifact.path.name))
             elif "ZIP" in mtype or sfx in {".apk", ".jar"}:
                 findings.extend(_inspect_zip_bytecode(artifact.path, matcher))
             elif sfx in {".c", ".cpp", ".py", ".s", ".asm", ".txt"} and artifact.size <= 512 * 1024:

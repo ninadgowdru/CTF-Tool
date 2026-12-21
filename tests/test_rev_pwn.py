@@ -6,6 +6,7 @@ import importlib.util
 import marshal
 import struct
 import zipfile
+import zlib
 from pathlib import Path
 
 from ctf_tool.core.flag import FlagMatcher
@@ -18,8 +19,12 @@ from ctf_tool.plugins.rev import (
     extract_stack_strings,
     inspect_dex,
     inspect_dotnet_metadata,
+    inspect_godot_pck,
+    inspect_hermes,
     inspect_java_class,
+    inspect_lua,
     inspect_pyc,
+    inspect_pyinstaller,
     inspect_wasm,
     parse_elf_metadata,
     parse_macho_metadata,
@@ -197,3 +202,49 @@ def test_rev_macho_stack_strings_and_byte_arrays(tmp_path: Path) -> None:
     arr = ", ".join(hex(b ^ 0x42) for b in b"CTF{arr_xor_win}")
     ba_hits = extract_byte_arrays(f"unsigned char enc[] = {{{arr}}};", matcher, "chall.c")
     assert any(f.flag_candidate == "CTF{arr_xor_win}" for f in ba_hits)
+
+
+def test_rev_pyinstaller_add_rol_lua_hermes_and_godot() -> None:
+    matcher = FlagMatcher(prefix="CTF")
+
+    # 1. PyInstaller CArchive unpacking
+    co = compile("flag = 'CTF{pyinst_carchive_ok}'", "<chall>", "exec")
+    comp_script = zlib.compress(marshal.dumps(co))
+    name_b = b"chall\x00"
+    entry_len = 18 + len(name_b)
+    toc_entry = struct.pack(">IIIIBc", entry_len, 0, len(comp_script), len(marshal.dumps(co)), 1, b"s") + name_b
+    toc_off = len(comp_script)
+    toc_len = len(toc_entry)
+    pkg_len = toc_off + toc_len + 88
+    cookie = struct.pack(">8sIIII", b"MEI\x0c\x0b\x0a\x0b\x0e", pkg_len, toc_off, toc_len, 311) + b"\x00" * 64
+    pyinst_blob = b"MZ" + b"\x00" * 62 + comp_script + toc_entry + cookie
+    pi_hits = inspect_pyinstaller(pyinst_blob, matcher, "chall.exe", prefix="CTF")
+    assert any(f.flag_candidate == "CTF{pyinst_carchive_ok}" for f in pi_hits)
+
+    # 2. Byte-shift (+13) and bit-rotation (ROL 3) byte-array recovery
+    add_arr = ", ".join(str((b + 13) & 0xFF) for b in b"CTF{byte_add_13}")
+    assert any(f.flag_candidate == "CTF{byte_add_13}" for f in extract_byte_arrays(f"t = [{add_arr}]", matcher, "add.py"))
+
+    rol_arr = ", ".join(hex(((b << 3) | (b >> 5)) & 0xFF) for b in b"CTF{bit_rot_3}")
+    assert any(f.flag_candidate == "CTF{bit_rot_3}" for f in extract_byte_arrays(f"r = [{rol_arr}]", matcher, "rot.c"))
+
+    # 3. Lua bytecode
+    lua = b"\x1bLua\x54\x00" + b"\x00" * 6 + b"CTF{lua_54_ok}\x00"
+    assert any(f.flag_candidate == "CTF{lua_54_ok}" for f in inspect_lua(lua, matcher, "chall.luac"))
+
+    # 4. Hermes bytecode
+    hermes = b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f" + struct.pack("<I", 94) + b"\x00" * 20 + b"CTF{hermes_ok}\x00"
+    assert any(f.flag_candidate == "CTF{hermes_ok}" for f in inspect_hermes(hermes, matcher, "index.android.bundle"))
+
+    # 5. Godot .pck (GDPC)
+    gd_script = b'extends Node\nvar f = "CTF{godot_pck_ok}"\n'
+    fpath = b"res://main.gd\x00\x00\x00"  # 16 bytes
+    file_data_off = 88 + 4 + len(fpath) + 32
+    gdpc = (
+        b"GDPC" + struct.pack("<IIII", 2, 4, 2, 0) + b"\x00" * 64
+        + struct.pack("<I", 1)
+        + struct.pack("<I", len(fpath)) + fpath
+        + struct.pack("<QQ", file_data_off, len(gd_script)) + b"\x00" * 16
+        + gd_script
+    )
+    assert any(f.flag_candidate == "CTF{godot_pck_ok}" for f in inspect_godot_pck(gdpc, matcher, "game.pck"))
