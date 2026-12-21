@@ -17,6 +17,11 @@ from dataclasses import dataclass
 from ctf_tool.core.flag import FlagMatcher
 from ctf_tool.core.models import ChallengeContext, Finding, PluginResult
 from ctf_tool.plugins.base import BasePlugin
+from ctf_tool.plugins.crypto_math import (
+    solve_aes_gcm_text,
+    solve_ecc_text,
+    solve_mt19937_text,
+)
 
 _MORSE_MAP: dict[str, str] = {
     ".-": "A", "-...": "B", "-.-.": "C", "-..": "D", ".": "E",
@@ -1595,16 +1600,36 @@ class CryptoPlugin(BasePlugin):
                                 )
                     break
 
-            # 3. Vigenere, RSA/Rabin, LCG, ECDSA, ECB, Hash, AES & Source audits
+            # 3. Vigenere, RSA/Rabin, LCG, ECDSA, MT19937, AES-GCM, ECC, ECB, Hash, AES & Source audits
             if not source.endswith((".py", ".sage")) and "-----BEGIN " not in blob:
                 findings.extend(solve_vigenere(blob, matcher))
             findings.extend(solve_rsa_text(blob, matcher, allow_network=ctx.allow_network))
             findings.extend(solve_lcg_text(blob))
             findings.extend(solve_ecdsa_nonce_reuse(blob))
+            findings.extend(solve_mt19937_text(blob))
+            findings.extend(solve_aes_gcm_text(blob))
+            findings.extend(solve_ecc_text(blob))
             findings.extend(detect_ecb_blocks(blob, source))
             findings.extend(identify_hashes(blob, source))
             findings.extend(audit_aes_mistakes(blob, source))
             findings.extend(audit_crypto_source(blob, source))
+
+        # 4. Cross-file correlated parameter solving (e.g., e in chal.py + n,c in output.txt)
+        if len(text_blobs) >= 2:
+            combined_blob = "\n".join(b for _, b in text_blobs)
+            if len(combined_blob) <= 1_048_576:
+                seen_details = {(f.title, f.detail) for f in findings}
+                for fn in (
+                    lambda t: solve_rsa_text(t, matcher, allow_network=ctx.allow_network),
+                    solve_lcg_text,
+                    solve_ecdsa_nonce_reuse,
+                    solve_aes_gcm_text,
+                    solve_ecc_text,
+                ):
+                    for cf in fn(combined_blob):
+                        if (cf.title, cf.detail) not in seen_details:
+                            seen_details.add((cf.title, cf.detail))
+                            findings.append(cf)
 
         return PluginResult(
             plugin_name=self.name,
