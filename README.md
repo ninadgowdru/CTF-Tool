@@ -213,7 +213,7 @@ ctf-tool list-plugins [--plugin-dir ./custom_plugins]
 
 ### `ui` — Modular Category Labs Web Workbench
 
-Launch a zero-dependency local Web UI (`http://127.0.0.1:8765`) with dedicated per-category workspaces (`Auto-Triage Hub`, `OSINT Investigator`, `Crypto Lab`, `Forensics Lab`, `Reverse Engineering Studio`, `Pwn & Binary Audit`, `Web Security Lab`, `Misc & Puzzles`, `Decode Scratchpad`, and `Writeups & Playbook KB`) supporting multi-file drag-and-drop, specialized inspector panels (EXIF/GPS maps, ELF mitigations/sinks, JWT claims, RSA/LFSR parameters, PCAP/disk stats), and JSON export:
+Launch a zero-dependency local Studio Web UI (`http://127.0.0.1:8765`) with a navigation rail of specialized category labs (`Auto-Triage Hub`, `Steganography Lab`, `OSINT Investigator`, `Crypto Lab`, `Forensics Lab`, `Reverse Engineering`, `Pwn & Binary Audit`, `Web Security Lab`, `Misc & Puzzles`, `Decode Scratchpad`, and `Writeup KB`) featuring an interactive **StegSolve visual bit-plane slicer**, multi-file drag-and-drop, live 512-byte Hex/ASCII preview, specialized lab inspector panels, and JSON export:
 
 ```bash
 ctf-tool ui --open
@@ -331,6 +331,7 @@ CTF-Tool/
 │       ├── pwn.py                       # ELF/PE hardening, gadget density, C/C++ bounds/fmt linter
 │       ├── rev.py                       # Native/Intel HEX/bytecode/APK analyzers & rodata decoders
 │       ├── rev_solvers.py               # AST/AC-3 flag-checker solver, packed-int & Z3/Ghidra/angr
+│       ├── stego.py                     # Deep zsteg bit-planes, StegSolve PNG slicer & zero-width Unicode
 │       └── web.py                       # JWT, HTTP transcript audit, static SAST rules, passive GET
 └── tests/                               # 77 unit & end-to-end pytest tests
 ```

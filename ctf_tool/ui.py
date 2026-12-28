@@ -15,14 +15,29 @@ from pathlib import Path
 from typing import Any
 
 from ctf_tool import __version__
+from ctf_tool.core.executor import verify_flag_candidate
 from ctf_tool.core.flag import DEFAULT_FLAG_PATTERN, FlagMatcher
 from ctf_tool.core.kb import DEFAULT_KB_PATH, WriteupKB
 from ctf_tool.core.models import ChallengeContext
 from ctf_tool.core.registry import PluginRegistry
 from ctf_tool.core.runner import execute_pipeline
+from ctf_tool.core.triage import triage_file
 from ctf_tool.plugins.crypto import decode_pipeline
 from ctf_tool.plugins.crypto_math import backend_capabilities as crypto_capabilities
+from ctf_tool.plugins.forensics import (
+    inspect_carved_embedded,
+    inspect_eof_trailing,
+    inspect_gif,
+    inspect_png,
+    inspect_text_stego,
+    inspect_wav,
+)
 from ctf_tool.plugins.rev_solvers import rev_backend_capabilities
+from ctf_tool.plugins.stego import (
+    decode_unicode_snow_stego,
+    generate_stego_visual_planes,
+    scan_image_stego_deep,
+)
 from ctf_tool.ui_html import HTML_PAGE
 
 
@@ -303,6 +318,124 @@ def create_ui_server(
                     report = execute_pipeline(ctx, registry, categories=categories)
                     cleaned = _strip_temp_paths(report.to_dict(), tmp_path)
                     self._send_json(HTTPStatus.OK, cleaned)
+                return
+
+            if parsed.path == "/api/stego/inspect":
+                ctype = self.headers.get("Content-Type", "")
+                fields: dict[str, str] = {}
+                uploaded: list[tuple[str, bytes]] = []
+                if "multipart/form-data" in ctype.lower():
+                    try:
+                        fields, uploaded = parse_multipart_form(ctype, body)
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+                else:
+                    try:
+                        raw_j = json.loads(body.decode("utf-8") if body else "{}")
+                        fields = {str(k): str(v) for k, v in raw_j.items() if v is not None}
+                    except json.JSONDecodeError:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid payload"})
+                        return
+
+                text_val = fields.get("text") or ""
+                if not uploaded and not text_val:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Upload an image/audio file or paste Unicode/whitespace text"})
+                    return
+
+                flag_regex = fields.get("flag_regex") or DEFAULT_FLAG_PATTERN
+                flag_prefix = fields.get("flag_prefix") or None
+                matcher = FlagMatcher(flag_regex, flag_prefix)
+
+                all_findings = []
+                if text_val:
+                    all_findings.extend(inspect_text_stego(text_val, matcher, "inline text"))
+                    zw_res = decode_unicode_snow_stego(text_val, matcher)
+                else:
+                    zw_res = {"zero_width_count": 0, "decoded": []}
+
+                visual_planes: list[dict[str, str]] = []
+                deep_strings: list[dict[str, str]] = []
+                png_chunks: list[dict[str, Any]] = []
+                image_info: dict[str, Any] = {}
+                file_meta: dict[str, Any] = {}
+
+                if uploaded:
+                    fname, fbytes = uploaded[0]
+                    with tempfile.TemporaryDirectory(prefix="ctf_stego_") as td:
+                        fpath = Path(td) / fname
+                        fpath.write_bytes(fbytes)
+                        art, t_finds = triage_file(fpath, matcher)
+                        all_findings.extend(t_finds)
+                        file_meta = {
+                            "filename": fname,
+                            "size": art.size,
+                            "magic_type": art.magic_type,
+                            "entropy": round(art.entropy, 4),
+                            "sha256": art.sha256,
+                            "md5": art.md5,
+                        }
+                        if any(k in art.magic_type for k in ("PNG", "JPEG", "GIF", "WebP", "Bitmap")) or fpath.suffix.lower() in {".png", ".bmp", ".gif", ".jpg", ".jpeg", ".webp", ".tif"}:
+                            deep = scan_image_stego_deep(fbytes, fname, matcher)
+                            image_info = deep.get("image_info", {})
+                            png_chunks = deep.get("chunks", [])
+                            deep_strings = deep.get("strings", [])
+                            all_findings.extend(deep.get("findings", []))
+                            visual_planes = generate_stego_visual_planes(fbytes)
+                            if "PNG" in art.magic_type:
+                                all_findings.extend(inspect_png(fpath, matcher))
+                            elif "GIF" in art.magic_type:
+                                all_findings.extend(inspect_gif(fpath, matcher))
+                            else:
+                                all_findings.extend(inspect_eof_trailing(fpath, art, matcher))
+                        elif "WAV" in art.magic_type or fpath.suffix.lower() == ".wav":
+                            all_findings.extend(inspect_wav(fpath, matcher))
+                        elif fbytes:
+                            zw_file = decode_unicode_snow_stego(fbytes.decode("utf-8", errors="ignore"), matcher)
+                            if zw_file.get("zero_width_count", 0) > zw_res.get("zero_width_count", 0):
+                                zw_res = zw_file
+
+                        if art.embedded_signatures:
+                            all_findings.extend(inspect_carved_embedded(fpath, art, matcher))
+
+                verified_list = []
+                flags_found = []
+                seen_v = set()
+                for f in all_findings:
+                    if not f.flag_candidate:
+                        continue
+                    v = verify_flag_candidate(f.flag_candidate, flag_prefix, f)
+                    k = (v["flag"], v["evidence"])
+                    if k not in seen_v:
+                        seen_v.add(k)
+                        verified_list.append(v)
+                    if v["verified"] and v["flag"] not in flags_found:
+                        flags_found.append(v["flag"])
+
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "file": file_meta,
+                        "image_info": image_info,
+                        "chunks": png_chunks,
+                        "planes": visual_planes,
+                        "strings": deep_strings,
+                        "zero_width": zw_res,
+                        "flags_found": flags_found,
+                        "verified_flags": verified_list,
+                        "findings": [
+                            {
+                                "plugin": f.plugin,
+                                "title": f.title,
+                                "detail": f.detail,
+                                "confidence": f.confidence,
+                                "flag_candidate": f.flag_candidate,
+                                "data": f.data,
+                            }
+                            for f in all_findings
+                        ],
+                    },
+                )
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {parsed.path}"})

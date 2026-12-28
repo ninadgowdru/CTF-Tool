@@ -931,7 +931,10 @@ def inspect_image_bitplanes_pil(path: Path, matcher: FlagMatcher) -> list[Findin
     seen_flags: set[str] = set()
     try:
         with Image.open(path) as img:
-            rgb_img = img.convert("RGBA") if "A" in img.getbands() else img.convert("RGB")
+            if "A" in img.getbands() or "transparency" in img.info:
+                rgb_img = img.convert("RGBA")
+            else:
+                rgb_img = img.convert("RGB")
             w, h = rgb_img.size
             if w * h > 4_000_000:
                 return []
@@ -1179,15 +1182,35 @@ class ForensicsPlugin(BasePlugin):
             elif "PCAP" in artifact.magic_type:
                 findings.extend(inspect_pcap(artifact.path, matcher))
             elif "PNG" in artifact.magic_type:
-                findings.extend(inspect_png(artifact.path, matcher))
-                findings.extend(inspect_image_bitplanes_pil(artifact.path, matcher))
+                png_hits = inspect_png(artifact.path, matcher)
+                pil_hits = inspect_image_bitplanes_pil(artifact.path, matcher)
+                findings.extend(png_hits)
+                findings.extend(pil_hits)
+                if not any(f.flag_candidate for f in png_hits + pil_hits) and artifact.size <= 4_194_304:
+                    from ctf_tool.plugins.stego import scan_image_stego_deep
+
+                    deep = scan_image_stego_deep(artifact.path.read_bytes(), artifact.path.name, matcher)
+                    for df in deep.get("findings", []):
+                        df.artifact_path = str(artifact.path)
+                        findings.append(df)
             elif artifact.path.read_bytes()[:2] == b"BM" and sfx == ".bmp":
-                findings.extend(inspect_bmp_lsb(artifact.path, matcher))
-                findings.extend(inspect_image_bitplanes_pil(artifact.path, matcher))
+                bmp_hits = inspect_bmp_lsb(artifact.path, matcher)
+                pil_hits = inspect_image_bitplanes_pil(artifact.path, matcher)
+                findings.extend(bmp_hits)
+                findings.extend(pil_hits)
+                if not any(f.flag_candidate for f in bmp_hits + pil_hits) and artifact.size <= 4_194_304:
+                    from ctf_tool.plugins.stego import scan_image_stego_deep
+
+                    deep = scan_image_stego_deep(artifact.path.read_bytes(), artifact.path.name, matcher)
+                    for df in deep.get("findings", []):
+                        df.artifact_path = str(artifact.path)
+                        findings.append(df)
             elif "WAV" in artifact.magic_type:
                 findings.extend(inspect_wav(artifact.path, matcher))
             elif "GIF" in artifact.magic_type:
                 findings.extend(inspect_gif(artifact.path, matcher))
+                findings.extend(inspect_image_bitplanes_pil(artifact.path, matcher))
+            elif "WebP" in artifact.magic_type or sfx == ".webp":
                 findings.extend(inspect_image_bitplanes_pil(artifact.path, matcher))
             elif sfx in {".mp4", ".m4v", ".mov"}:
                 findings.extend(inspect_mp4_atoms(artifact.path, matcher))

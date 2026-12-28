@@ -74,9 +74,10 @@ def test_ui_server_end_to_end_upload_decode_kb_and_limits(tmp_path: Path) -> Non
             assert resp.status == 200
             html = resp.read().decode("utf-8")
             assert "CTF-Tool" in html
-            for ws_title in ("Auto-Triage Hub", "OSINT Investigator", "Crypto Lab", "Forensics Lab", "Reverse Engineering", "Pwn & Binary Audit", "Web Security Lab", "Misc & Puzzles"):
+            for ws_title in ("Auto-Triage Hub", "Steganography Lab", "OSINT Investigator", "Crypto Lab", "Forensics Lab", "Reverse Engineering", "Pwn & Binary Audit", "Web Security Lab", "Misc & Puzzles"):
                 assert ws_title in html
             assert "/api/analyze" in html
+            assert "/api/stego/inspect" in html
 
         # 2. GET /api/info returns engines & plugins
         with urllib.request.urlopen(f"{base_url}/api/info") as resp:
@@ -142,6 +143,43 @@ def test_ui_server_end_to_end_upload_decode_kb_and_limits(tmp_path: Path) -> Non
             osint_rep = json.loads(resp.read().decode("utf-8"))
             assert [r["category"] for r in osint_rep["results"]] == ["osint"]
             assert "CTF{osint_ws_ok}" in osint_rep["flags_found"]
+
+        # 5c. Steganography Studio visual bit-plane slicing + LSB & Zero-Width extraction
+        import importlib.util
+        import io as _io
+
+        if importlib.util.find_spec("PIL") is not None:
+            from PIL import Image
+
+            secret_b = b"CTF{stego_studio_ok}\x00"
+            bits = [(b >> (7 - i)) & 1 for b in secret_b for i in range(8)]
+            im = Image.new("RGB", (64, 8), (90, 90, 90))
+            px = list(im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata())
+            for i, bit in enumerate(bits):
+                r, g, b = px[i]
+                px[i] = ((r & ~1) | bit, g, b)
+            im.putdata(px)
+            png_buf = _io.BytesIO()
+            im.save(png_buf, format="PNG")
+
+            zwc = "".join("\u200b" if bit == "0" else "\u200c" for ch in "CTF{zw_ok}" for bit in f"{ord(ch):08b}")
+            s_ctype, s_body = _build_multipart_body(
+                {"flag_prefix": "CTF", "text": f"normal {zwc}text"},
+                [("hidden.png", png_buf.getvalue())],
+            )
+            s_req = urllib.request.Request(
+                f"{base_url}/api/stego/inspect",
+                data=s_body,
+                headers={"Content-Type": s_ctype},
+                method="POST",
+            )
+            with urllib.request.urlopen(s_req) as resp:
+                st = json.loads(resp.read().decode("utf-8"))
+                assert "CTF{stego_studio_ok}" in st["flags_found"]
+                assert any(d["flags"] == ["CTF{zw_ok}"] for d in st["zero_width"]["decoded"])
+                assert len(st["planes"]) >= 8
+                assert st["planes"][0]["src"].startswith("data:image/png;base64,")
+                assert any(c["type"] == "IHDR" for c in st["chunks"])
 
         # 6. Upload limit enforcement (413 Payload Too Large)
         ctype_big, big_body = _build_multipart_body({}, [("huge.bin", b"A" * (80 * 1024))])
