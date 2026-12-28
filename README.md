@@ -7,7 +7,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-2EA44F)](#design-principles)
 [![Plugins](https://img.shields.io/badge/Plugins-7%20Built--in%20%2B%20Custom-F97316)](#plugin-capabilities)
-[![Tests](https://img.shields.io/badge/Tests-74%20Passing-2EA44F)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-77%20Passing-2EA44F)](#development--testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-EAB308)](LICENSE)
 
 [Quick Start](#quick-start) • [Architecture](#architecture) • [Plugins](#plugin-capabilities) • [CLI Reference](#cli-reference) • [Benchmark](#nyu_ctf_bench-evaluation) • [Extending](#extending-with-custom-plugins)
@@ -211,6 +211,15 @@ ctf-tool benchmark ./NYU_CTF_Bench --split development -c crypto,forensics -o de
 ctf-tool list-plugins [--plugin-dir ./custom_plugins]
 ```
 
+### `ui` — Interactive Web Workbench
+
+Launch a zero-dependency local Web UI (`http://127.0.0.1:8765`) for multi-file drag-and-drop uploads, real-time flag recovery badges, classification score bars, instant decode scratchpad, KB search, and JSON report download:
+
+```bash
+ctf-tool ui --open
+ctf-tool ui --host 127.0.0.1 --port 8765
+```
+
 ---
 
 ## NYU_CTF_Bench Evaluation
@@ -296,7 +305,9 @@ CTF-Tool/
 ├── LICENSE                              # MIT License
 ├── README.md
 ├── ctf_tool/
-│   ├── cli.py                           # CLI (`analyze`, `decode`, `list-plugins`, `kb`, `benchmark`)
+│   ├── cli.py                           # CLI (`analyze`, `decode`, `ui`, `list-plugins`, `kb`, `benchmark`)
+│   ├── ui.py                            # Local Web UI server, multipart parser & REST endpoints
+│   ├── ui_html.py                       # Self-contained dark-mode Web Workbench SPA
 │   ├── core/
 │   │   ├── benchmark.py                 # Confusion matrix, PRF1, Top-3, latency & split checks
 │   │   ├── classifier.py                # Multi-signal Top-1/Top-3 challenge classifier
@@ -321,7 +332,7 @@ CTF-Tool/
 │       ├── rev.py                       # Native/Intel HEX/bytecode/APK analyzers & rodata decoders
 │       ├── rev_solvers.py               # AST/AC-3 flag-checker solver, packed-int & Z3/Ghidra/angr
 │       └── web.py                       # JWT, HTTP transcript audit, static SAST rules, passive GET
-└── tests/                               # 74 unit & end-to-end pytest tests
+└── tests/                               # 77 unit & end-to-end pytest tests
 ```
 
 ---
@@ -332,7 +343,7 @@ CTF-Tool/
 uv run --no-sync --with pytest pytest -v
 ```
 
-Latest verified test run: `74 passed in 36.85s`.
+Latest verified test run: `77 passed in 40.83s`.
 
 ---
 

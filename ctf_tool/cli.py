@@ -24,6 +24,7 @@ from ctf_tool.core.models import ChallengeContext, Finding, RunReport
 from ctf_tool.core.registry import PluginRegistry
 from ctf_tool.core.runner import execute_pipeline, expand_input_paths
 from ctf_tool.plugins.crypto import decode_pipeline
+from ctf_tool.ui import start_ui_server
 
 
 def _build_registry(plugin_dir: str | None) -> PluginRegistry:
@@ -295,6 +296,17 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    start_ui_server(
+        host=args.host,
+        port=args.port,
+        plugin_dir=args.plugin_dir,
+        kb_path=Path(args.kb_path),
+        open_browser=args.open,
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the root CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -384,6 +396,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--json", action="store_true", help="Print full JSON summary to stdout")
     p_bench.add_argument("-o", "--output", help="Write full JSON summary to file path")
     p_bench.set_defaults(func=_cmd_benchmark)
+
+    p_ui = sub.add_parser("ui", help="Launch local Web UI workbench for uploading files and inspecting flags")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=8765, help="Port to listen on (default: 8765)")
+    p_ui.add_argument("--open", action="store_true", help="Automatically open default browser")
+    p_ui.add_argument("--plugin-dir", help="Optional custom plugin directory")
+    p_ui.add_argument("--kb-path", default=str(DEFAULT_KB_PATH), help="SQLite writeup KB path")
+    p_ui.set_defaults(func=_cmd_ui)
 
     return parser
 
