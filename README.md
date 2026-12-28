@@ -211,9 +211,9 @@ ctf-tool benchmark ./NYU_CTF_Bench --split development -c crypto,forensics -o de
 ctf-tool list-plugins [--plugin-dir ./custom_plugins]
 ```
 
-### `ui` — Interactive Web Workbench
+### `ui` — Modular Category Labs Web Workbench
 
-Launch a zero-dependency local Web UI (`http://127.0.0.1:8765`) for multi-file drag-and-drop uploads, real-time flag recovery badges, classification score bars, instant decode scratchpad, KB search, and JSON report download:
+Launch a zero-dependency local Web UI (`http://127.0.0.1:8765`) with dedicated per-category workspaces (`Auto-Triage Hub`, `OSINT Investigator`, `Crypto Lab`, `Forensics Lab`, `Reverse Engineering Studio`, `Pwn & Binary Audit`, `Web Security Lab`, `Misc & Puzzles`, `Decode Scratchpad`, and `Writeups & Playbook KB`) supporting multi-file drag-and-drop, specialized inspector panels (EXIF/GPS maps, ELF mitigations/sinks, JWT claims, RSA/LFSR parameters, PCAP/disk stats), and JSON export:
 
 ```bash
 ctf-tool ui --open

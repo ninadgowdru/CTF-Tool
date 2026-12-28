@@ -69,11 +69,13 @@ def test_ui_server_end_to_end_upload_decode_kb_and_limits(tmp_path: Path) -> Non
     base_url = f"http://127.0.0.1:{port}"
 
     try:
-        # 1. GET / serves the workbench HTML page
+        # 1. GET / serves the multi-workspace workbench HTML page
         with urllib.request.urlopen(f"{base_url}/") as resp:
             assert resp.status == 200
             html = resp.read().decode("utf-8")
-            assert "CTF-Tool Workbench" in html
+            assert "CTF-Tool" in html
+            for ws_title in ("Auto-Triage Hub", "OSINT Investigator", "Crypto Lab", "Forensics Lab", "Reverse Engineering", "Pwn & Binary Audit", "Web Security Lab", "Misc & Puzzles"):
+                assert ws_title in html
             assert "/api/analyze" in html
 
         # 2. GET /api/info returns engines & plugins
@@ -124,6 +126,22 @@ def test_ui_server_end_to_end_upload_decode_kb_and_limits(tmp_path: Path) -> Non
         with urllib.request.urlopen(f"{base_url}/api/kb/search?q=rsa") as resp:
             kb_res = json.loads(resp.read().decode("utf-8"))
             assert kb_res["hits"]
+
+        # 5b. Category-focused workspace execution (e.g. OSINT Investigator)
+        osint_ctype, osint_body = _build_multipart_body(
+            {"categories": "osint", "flag_prefix": "CTF"},
+            [("clue_note.txt", b"GPS 37.7749, -122.4194 contact admin@ctf.example CTF{osint_ws_ok}")],
+        )
+        osint_req = urllib.request.Request(
+            f"{base_url}/api/analyze",
+            data=osint_body,
+            headers={"Content-Type": osint_ctype},
+            method="POST",
+        )
+        with urllib.request.urlopen(osint_req) as resp:
+            osint_rep = json.loads(resp.read().decode("utf-8"))
+            assert [r["category"] for r in osint_rep["results"]] == ["osint"]
+            assert "CTF{osint_ws_ok}" in osint_rep["flags_found"]
 
         # 6. Upload limit enforcement (413 Payload Too Large)
         ctype_big, big_body = _build_multipart_body({}, [("huge.bin", b"A" * (80 * 1024))])
