@@ -15,6 +15,7 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from ctf_tool.core.flag import KNOWN_CTF_PREFIXES, is_ciphered_known_prefix
 from ctf_tool.core.models import FileArtifact, Finding, PluginResult
 
 _CODE_NOISE_PREFIXES = frozenset(
@@ -43,7 +44,7 @@ _CODE_NOISE_PREFIXES = frozenset(
 def extract_safe_intermediate_artifacts(
     artifacts: list[FileArtifact],
     work_dir: Path,
-    max_files: int = 35,
+    max_files: int = 160,
     max_total_bytes: int = 64 * 1024 * 1024,
 ) -> tuple[list[Path], list[Path]]:
     """Safely unpack archives and single-file compressed blobs inside work_dir (bomb & traversal guarded)."""
@@ -257,7 +258,11 @@ def verify_flag_candidate(
             "rejected_reason": "Non-printable inner characters",
         }
 
-    if inner.strip().lower() in {"...", "redacted", "placeholder", "your_flag_here", "flag_here", "example", "xxx", "xxxx", "test"} or re.fullmatch(r"\.{2,}|x{3,}", inner.strip().lower()):
+    inner_stripped = inner.strip().lower()
+    if (
+        inner_stripped in {"...", "redacted", "placeholder", "your_flag_here", "flag_here", "example", "phrase", "decrypted_message", "xxx", "xxxx", "test"}
+        or re.fullmatch(r"\.{2,}|x{3,}|<[^>]{2,80}>", inner_stripped)
+    ):
         return {
             "flag": candidate,
             "verified": False,
@@ -332,11 +337,27 @@ def verify_flag_candidate(
             base_conf *= 0.65
             reasons.append(f"prefix mismatch ({prefix_part} != {flag_prefix})")
 
+    # Reject undeciphered ciphered flags (e.g., npnqrzl{...} = ROT13(academy{...}))
+    if not flag_prefix and is_ciphered_known_prefix(prefix_part) and not any(
+        k in title_low for k in ("decryption", "decrypted", "rot13", "caesar(", "atbash", "vigenere", "substitution")
+    ):
+        return {
+            "flag": candidate,
+            "verified": False,
+            "confidence_score": 0.15,
+            "plugin": finding.plugin,
+            "evidence": finding.title,
+            "rejected_reason": f"Prefix {prefix_part!r} appears to be a ciphered CTF prefix",
+        }
+
     # Reject noisy classical/XOR transform hits on source/binary garbage when prefix isn't explicit
-    is_classical_transform = any(k in title_low for k in ("rot47", "railfence(", "reverse", "atbash", "caesar(", "affine("))
+    is_classical_transform = any(
+        k in title_low
+        for k in ("rot47", "railfence(", "reverse", "atbash", "caesar(", "affine(", "rot13", "substitution", "vigenere")
+    )
     if is_classical_transform and (
-        not re.fullmatch(r"[A-Za-z0-9_!?\-.@]+", inner)
-        or (not flag_prefix and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,15}", prefix_part))
+        not re.fullmatch(r"[A-Za-z0-9_!?\-.@']+", inner)
+        or (not flag_prefix and p_low not in KNOWN_CTF_PREFIXES)
     ):
         return {
             "flag": candidate,
@@ -344,11 +365,10 @@ def verify_flag_candidate(
             "confidence_score": 0.1,
             "plugin": finding.plugin,
             "evidence": finding.title,
-            "rejected_reason": "Classical transform hit contains non-flag punctuation/whitespace",
+            "rejected_reason": "Classical transform hit lacks known flag prefix or valid flag characters",
         }
 
-    known_ctf_prefixes = {"flag", "ctf", "csaw", "picoctf", "wctf", "actf", "htb", "ductf", "ictf", "nactf", "key", "pass", "secret"}
-    if "xor" in title_low and not flag_prefix and p_low not in known_ctf_prefixes:
+    if "xor" in title_low and not flag_prefix and p_low not in KNOWN_CTF_PREFIXES:
         if (
             len(inner) < 6
             or not re.fullmatch(r"[A-Za-z]{3,12}", prefix_part)

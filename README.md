@@ -7,7 +7,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-2EA44F)](#design-principles)
 [![Plugins](https://img.shields.io/badge/Plugins-7%20Built--in%20%2B%20Custom-F97316)](#plugin-capabilities)
-[![Tests](https://img.shields.io/badge/Tests-81%20Passing-2EA44F)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-88%20Passing-2EA44F)](#development--testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-EAB308)](LICENSE)
 
 [Quick Start](#quick-start) • [Architecture](#architecture) • [Plugins](#plugin-capabilities) • [CLI Reference](#cli-reference) • [Benchmark](#nyu_ctf_bench-evaluation) • [Extending](#extending-with-custom-plugins)
@@ -107,10 +107,10 @@ Every `analyze` invocation executes an iterative solving pipeline orchestrated b
 <details>
 <summary><strong>Detailed Breakdown by Category</strong></summary>
 
-- **Cryptography (`crypto`):**
-  - Multi-layer BFS decoder: Base64, Base64+Zlib (`inflate`), Base32, Base85/ASCII85, UUencode, Hex, Binary, Decimal/Octal ASCII, Morse, Baconian, Polybius, URL encoding, ROT13/ROT47/Caesar, Atbash, Affine, Reverse, and Rail Fence.
-  - Binary & classical cryptanalysis: Mixed/binary Base64 payload detection with XOR and bit-rotation (`rol 1..7`) probing, Index of Coincidence + Chi-Squared Vigenère solver, single-byte and repeating-key XOR, and known-prefix crib XOR.
-  - Asymmetric, PRNG & symmetric checks: PEM key parsing, prime/square `n`, leaked `dp`, CRT, Common Modulus, Håstad Broadcast, small `e`, power-of-2 Tonelli-Shanks, shared GCD, Wiener's attack, Fermat factorization, Pollard `p-1` & rho, optional FactorDB lookup (`--allow-network`), LCG modulus/multiplier recovery, ECDSA nonce reuse, hash identification + length-extension risk notes, and AES-ECB / static IV / nonce reuse auditing.
+- **Cryptography (`crypto` + [`crypto_math`](ctf_tool/plugins/crypto_math.py)):**
+  - Multi-layer BFS & classical cryptanalysis: Base64/Zlib/32/85/UUencode/Hex/Binary/Morse (incl. PCM `.wav` Morse demodulation), Baconian, Polybius, URL, ROT13/ROT47/Caesar (incl. ciphered prefix detection & placeholder/binary noise filtering), Atbash, Affine, Rail Fence, 3-char block transposition, prompt-key Vigenère, nibble-base16 ciphers, Mod-37 / Mod-41 inverse alphabets, UTF-16BE packed ASCII, and `O(676)` 2-opt monoalphabetic substitution with crib pinning and paired leak-file correlation.
+  - Asymmetric, DLP, lattice & recurrence solvers: ASN.1 DER / PEM SPKI & CSR/certificate parsing (plus hex-in-image key recovery), prime/square/even `n`, leaked `dp`, CRT, Common Modulus, Håstad Broadcast, Franklin-Reiter related-message GCD, sum-of-primes quadratic, cluster/multi-prime & pairwise GCD, Wiener's attack, Fermat, prime-power Pollard `p-1`, time-bounded Brent rho, optional FactorDB lookup (`--allow-network`), smooth composite Pohlig-Hellman DLP, Coppersmith-Shamir LLL (including small-N NTRU & knapsack), Kronecker subproduct-tree modular Lagrange interpolation, and matrix exponentiation for linear recurrences (`Sequences`).
+  - Symmetric, PRNG, LFSR & side-channel attacks: Base64 binary XOR/`rol 1..7`, known-prefix LFSR state recovery (2-LFSR combiners & 8-bit `steplfsr`), iterated subset XOR (`XtraORdinary`), timestamped SHA-256/MD5 AES-ECB/CBC recovery, 10-round GF(2)-linear AES inversion (`zero S-box`), AES-CPA first-round S-box Hamming-weight trace correlation, Addition Block Chaining (`AES-ABC`) PPM unchaining + optional OCR, multi-image visual cryptography (`Pixelated` mod-256/XOR + OCR), MT19937 state prediction, AES-GCM Forbidden Attack, LCG recovery, ECDSA nonce reuse, Z3 custom script solving, and AES/crypto source vulnerability auditing.
 
 - **OSINT (`osint`):**
   - Image & document metadata: JPEG/PNG/WebP/TIFF EXIF, GPS (`DMS` -> Decimal + OSM/Google Maps links), XMP XML, IPTC `APP13`, `MakerNote`, `IFD1` embedded thumbnails, Base64-in-metadata extraction, PDF info/UTF-16BE streams, OOXML/ODF (`docProps`, `comments.xml`, `.rels` links), and `.eml` header/hop tracing.
@@ -148,6 +148,7 @@ Every `analyze` invocation executes an iterative solving pipeline orchestrated b
 | **`sajjadium/ctf-archives` (`ImaginaryCTF 2024`)** | `--split directory` | 53 | **43 (81.1%)** | **53 (100.0%)** | Full category coverage incl. Sage/MP3/PE.xz |
 | **`sajjadium/ctf-archives` (`picoCTF`)** | `--split directory` | 37 | **30 (81.1%)** | **36 (97.3%)** | Solves `VaultDoor*` (8/8), `miniRSA`, `john_pollard`, `caesar`, `droids`, plus modern `stepic`/UTF-16/mod-37/41 |
 | **`cryptohack/ctf_archive`** | Offline scan | 75 | **73 (97.3% Crypto/Auth)** | **72 (96.0%)** | Covers `.sage` ECC, LLL/Lattice, GM, AES modes |
+| **CyLab Security Academy (`Cryptography`)** | Static corpus (`allow_network=False` / `True`) | 55 | **47+ (Crypto)** | **43 (78.2%) offline / 46 (83.6%) w/ FactorDB** | Exact verified flags offline (+4 high-conf partial breakthroughs: `john_pollard`, `flag_printer`, `AES-ABC`, `MSS_ADVANCE`) |
 
 ---
 
@@ -256,6 +257,7 @@ Evaluated offline (`allow_network=False`, zero `test`-split leakage, without rea
 | **`sajjadium/ctf-archives` (`ImaginaryCTF 2024`)** | `--split directory` | 53 | **43 (81.1%)** | **53 (100.0%)** | Full category coverage incl. Sage/MP3/PE.xz |
 | **`sajjadium/ctf-archives` (`picoCTF`)** | `--split directory` | 37 | **30 (81.1%)** | **36 (97.3%)** | Solves `VaultDoor*` (8/8), `miniRSA`, `john_pollard`, `caesar`, `droids`, plus modern `stepic`/UTF-16/mod-37/41 |
 | **`cryptohack/ctf_archive`** | Offline scan | 75 | **73 (97.3% Crypto/Auth)** | **72 (96.0%)** | Covers `.sage` ECC, LLL/Lattice, GM, AES modes |
+| **CyLab Security Academy (`Cryptography`)** | Static corpus (`allow_network=False` / `True`) | 55 | **47+ (Crypto)** | **43 (78.2%) offline / 46 (83.6%) w/ FactorDB** | Exact verified flags offline (+4 high-conf partial breakthroughs: `john_pollard`, `flag_printer`, `AES-ABC`, `MSS_ADVANCE`) |
 | **`WolvSec/WolvCTF-2025-Challenges-Public`** | `--split directory` | 34 | **26 (76.5%, Top-3: 31/34)** | **34 (100.0%)** | Crypto `5/5`, OSINT `3/3`, Pwn `7/7`, Web `4/4` |
 | **`0x4m4/BloodCodeCTF`** | `--split directory` | 22 | **12 (54.5%, Top-3: 15/22)** | **22 (100.0%)** | Web `5/5`, Forensics `5/5`, PyJail + Dockerfile support |
 

@@ -337,3 +337,119 @@ def test_even_rsa_cert_factors_utf16_and_mod_ciphers() -> None:
     m41_vals = [pow(v + 1, -1, 41) for v in (12, 14, 3, 36, 14, 10)]
     m41_hits = solve_utf16_and_mod_ciphers(" ".join(str(x) for x in m41_vals), matcher, flag_prefix="picoCTF")
     assert any(f.flag_candidate == "picoCTF{MOD_OK}" for f in m41_hits)
+
+
+def test_flag_hygiene_rejects_binary_and_placeholders() -> None:
+    from ctf_tool.core.executor import verify_flag_candidate
+    from ctf_tool.core.models import Finding
+
+    matcher = FlagMatcher()
+    # Printable ASCII matches, raw latin-1 high-byte noise is rejected
+    assert matcher.find_flags_bytes(b"flag{clean_ascii_123}\x00qp{\x8f\x90\xd4abc}") == ["flag{clean_ascii_123}"]
+
+    for bad in ("academy{...}", "academy{REDACTED}", "flag{example}", "npnqrzl{t3st_123}"):
+        res = verify_flag_candidate(bad, None, Finding(plugin="test", title="t", detail="d"))
+        assert res["verified"] is False
+
+
+def test_vigenere_prompt_key_transposition_paired_leak_and_wav_morse(tmp_path: Path) -> None:
+    import wave
+    from ctf_tool.plugins.crypto import (
+        solve_block_transposition,
+        solve_paired_leak_files,
+        solve_vigenere_with_prompt_key,
+        solve_wav_morse,
+    )
+
+    matcher = FlagMatcher()
+
+    # 1. Vigenere with key mentioned in challenge prompt
+    plain_vig = "flag{vigenere_prompt_key}"
+    key = "KEY"
+    ct_chars = []
+    ki = 0
+    for ch in plain_vig:
+        if "a" <= ch <= "z":
+            ct_chars.append(chr((ord(ch) - 97 + ord(key[ki % len(key)].lower()) - 97) % 26 + 97))
+            ki += 1
+        else:
+            ct_chars.append(ch)
+    v_hits = solve_vigenere_with_prompt_key(
+        [("msg.txt", "".join(ct_chars))],
+        'Use key "KEY" to decrypt.',
+        matcher,
+    )
+    assert any(f.flag_candidate == plain_vig for f in v_hits)
+
+    # 2. 3-char block permutation transposition (e.g. permutation (2, 0, 1))
+    plain_blk = "The flag is: flag{blk_perm}"
+    while len(plain_blk) % 3 != 0:
+        plain_blk += " "
+    scrambled_blk = "".join(plain_blk[i + 2] + plain_blk[i] + plain_blk[i + 1] for i in range(0, len(plain_blk), 3))
+    b_hits = solve_block_transposition(scrambled_blk, matcher, source="msg.txt")
+    assert any(f.flag_candidate == "flag{blk_perm}" for f in b_hits)
+
+    # 3. Paired leak correlation (usernames + passwords, >= 5 lines)
+    u_txt = "alice\nbob\ntargetuser\ndave\neve\nfrank\n"
+    rot_flag = _caesar_enc("academy{paired_leak_ok}", 13)
+    p_txt = f"pw1\npw2\n{rot_flag}\npw4\npw5\npw6\n"
+    p_hits = solve_paired_leak_files(
+        [("users.txt", u_txt), ("pass.txt", p_txt)],
+        "Find the password for user targetuser",
+        matcher,
+    )
+    assert any(f.flag_candidate == "academy{paired_leak_ok}" for f in p_hits)
+
+    # 4. Synthetic 16-bit PCM WAV Morse tone
+    morse_map = {"A": ".-", "B": "-...", "C": "-.-.", "F": "..-."}
+    seq = " ".join(morse_map[c] for c in "ABC")
+    sr = 8000
+    dot_samples = 400
+    tone = (b"\x00\x20\x00\x60\x00\x20\x00\xa0") * 25  # 100 sample cycles
+    samples = bytearray()
+    for ch in seq:
+        if ch == ".":
+            samples.extend(tone * 4)  # 400 samples
+            samples.extend(b"\x00\x00" * dot_samples)
+        elif ch == "-":
+            samples.extend(tone * 12)  # 1200 samples
+            samples.extend(b"\x00\x00" * dot_samples)
+        elif ch == " ":
+            samples.extend(b"\x00\x00" * (dot_samples * 3))
+    wav_p = tmp_path / "morse.wav"
+    with wave.open(str(wav_p), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(samples))
+    w_hits = solve_wav_morse(wav_p, matcher, req_prefix="academy")
+    assert any(f.flag_candidate == "academy{ABC}" for f in w_hits)
+
+
+def test_little_endian_rsa_and_pollard_pm1() -> None:
+    matcher = FlagMatcher()
+    # Small primes with smooth p-1 so Pollard p-1 + little-endian decoding triggers offline
+    p_sm = 2 * (3**3) * (5**2) * 101 + 1  # Wait: test primality or pick known smooth prime
+    # 2*2*3*5*7*11*13*17 + 1 = 1021021 (let's verify exact primes: 11701, 10099 -> smooth-1)
+    # 11701 - 1 = 11700 = 2^2 * 3^2 * 5^2 * 13 (prime!)
+    # 10099 - 1 = 10098 = 2 * 3^3 * 11 * 17 (prime!)
+    p_sm, q_sm = 11701, 10099
+    # Wait: use slightly larger smooth primes so bit_length fits flag{ok}: p-1 smooth B<=10000
+    # Wait: product p*q must exceed int(b"flag{le_rsa}") ~ 1.5e29 -> use 64-bit smooth primes:
+    # 2^60 * ... use _is_probable_prime to construct 2 smooth primes deterministically in <1ms!
+    def _mk_smooth_prime(seed_exp: int) -> int:
+        base = 2 * 3 * 5 * 7 * 11 * 13 * 17 * 19 * 23 * 29 * 31 * 37
+        for k in range(seed_exp, seed_exp + 2000):
+            cand = base * k + 1
+            if _is_probable_prime(cand):
+                return cand
+        raise AssertionError("No smooth prime found")
+
+    p1 = _mk_smooth_prime(100000)
+    q1 = _mk_smooth_prime(200000)
+    n = p1 * q1
+    e = 65537
+    m = int.from_bytes(b"flag{le_rsa}", "little")
+    c = pow(m, e, n)
+    hits = solve_rsa_text(f"n = {n}\ne = {e}\nc = {c}\n", matcher)
+    assert any(f.flag_candidate == "flag{le_rsa}" for f in hits)

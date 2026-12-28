@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ctf_tool.core.flag import DEFAULT_FLAG_PATTERN
+
 
 @dataclass(slots=True)
 class Finding:
@@ -59,7 +61,7 @@ class ChallengeContext:
     files: list[Path] = field(default_factory=list)
     text: str | None = None
     url: str | None = None
-    flag_pattern: str = r"[A-Za-z0-9_]{2,16}\{[^}\r\n]{3,128}\}"
+    flag_pattern: str = DEFAULT_FLAG_PATTERN
     flag_prefix: str | None = None
     allow_network: bool = False
     artifacts: list[FileArtifact] = field(default_factory=list)

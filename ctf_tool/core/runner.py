@@ -12,7 +12,7 @@ from ctf_tool.core.executor import (
     extract_safe_intermediate_artifacts,
     verify_flag_candidate,
 )
-from ctf_tool.core.flag import FlagMatcher
+from ctf_tool.core.flag import KNOWN_CTF_PREFIXES, FlagMatcher
 from ctf_tool.core.kb import match_playbook
 from ctf_tool.core.llm import LLMProvider
 from ctf_tool.core.models import ChallengeContext, Finding, PluginResult, RunReport
@@ -209,7 +209,44 @@ def execute_pipeline(
             seen_flags.add(finding.flag_candidate)
             flags_found.append(finding.flag_candidate)
 
-    verified_flags.sort(key=lambda v: v["confidence_score"], reverse=True)
+    # Demote unverified raw triage/osint unknown-prefix hits if a known-prefix flag was recovered
+    has_known_verified = any(
+        v.get("verified")
+        and (
+            v["flag"].split("{", 1)[0].lower() in KNOWN_CTF_PREFIXES
+            or (ctx.flag_prefix and v["flag"].split("{", 1)[0].lower() == ctx.flag_prefix.lower())
+        )
+        for v in verified_flags
+    )
+    if has_known_verified:
+        has_caesar_inner = any(
+            v.get("verified") and "caesar_inner" in v.get("evidence", "").lower()
+            for v in verified_flags
+        )
+        for v in verified_flags:
+            pfx_low = v["flag"].split("{", 1)[0].lower()
+            if (
+                v.get("verified")
+                and v.get("plugin") in {"triage", "osint"}
+                and (
+                    has_caesar_inner
+                    or (
+                        pfx_low not in KNOWN_CTF_PREFIXES
+                        and not (ctx.flag_prefix and pfx_low == ctx.flag_prefix.lower())
+                    )
+                )
+            ):
+                v["verified"] = False
+                v["confidence_score"] = 0.15
+                v["rejected_reason"] = "Superseded by verified known-prefix flag (likely undeciphered text)"
+        flags_found = []
+        seen_flags.clear()
+        for v in verified_flags:
+            if v.get("verified") and v["flag"] not in seen_flags:
+                seen_flags.add(v["flag"])
+                flags_found.append(v["flag"])
+
+    verified_flags.sort(key=lambda v: (bool(v.get("verified")), v["confidence_score"]), reverse=True)
 
     # Knowledge Base Playbook Hints (respect blind benchmark mode to avoid contamination)
     matched_cards = match_playbook(ctx.artifacts, all_findings, ctx.text)

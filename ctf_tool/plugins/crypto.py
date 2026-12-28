@@ -6,29 +6,53 @@ import base64
 import binascii
 import difflib
 import importlib.util
+import itertools
 import json
 import math
 import re
+import struct
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 import zlib
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 
-from ctf_tool.core.flag import FlagMatcher
+from ctf_tool.core.flag import (
+    KNOWN_CTF_PREFIXES,
+    FlagMatcher,
+    detect_prompt_flag_prefix,
+)
 from ctf_tool.core.models import ChallengeContext, Finding, PluginResult
 from ctf_tool.plugins.base import BasePlugin
 from ctf_tool.plugins.crypto_math import (
+    extract_csr_and_cert_flags,
+    extract_pem_rsa_pubkeys_der,
+    franklin_reiter_attack,
+    solve_aes_abc_ppm,
+    solve_aes_cpa_traces,
     solve_aes_gcm_text,
+    solve_custom_python_ciphers,
     solve_diffie_hellman_text,
     solve_ecc_text,
+    solve_kronecker_lagrange_interpolation,
     solve_lfsr_known_plaintext,
+    solve_lfsr_python_and_config,
+    solve_linear_aes_zero_sbox,
+    solve_linear_recurrence_matrix,
     solve_mt19937_text,
+    solve_nibble_base16_ciphers,
+    solve_ntru_small_lattice,
+    solve_pixelated_images,
     solve_python_cipher_z3,
     solve_rsa_private_key_decrypt,
+    solve_smooth_composite_dlp,
     solve_substitution_cipher,
     solve_symmetric_cipher_params,
+    solve_timestamped_aes,
+    solve_xtraordinary_xor,
     sympy_factor_int,
 )
 
@@ -47,10 +71,11 @@ _MORSE_MAP: dict[str, str] = {
 _COMMON_WORDS = (
     "the", "and", "flag", "is", "this", "that", "key", "secret", "pass",
     "hello", "ctf", "crypto", "you", "for", "with", "not", "are",
+    "caesar", "cipher", "hidden", "message", "next", "time", "rounds", "rot13",
 )
 
 _RSA_VAR_RE = re.compile(
-    r"\b(n|e|c|d|p|q|dp|dq)\b\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)",
+    r"\b(n|e|c|ct|d|p|q|dp|dq|x|s|delta)\b\s*[:=]\s*(0x[0-9a-fA-F]+|-?[0-9a-fA-F]+)",
     re.IGNORECASE,
 )
 
@@ -176,6 +201,16 @@ def _try_morse(s: str) -> str | None:
     return res if res else None
 
 
+def _try_bytes_literal(s: str) -> str | None:
+    stripped = s.strip()
+    m = re.fullmatch(r"b?(['\"])([^\r\n]{8,})\1", stripped)
+    if m:
+        inner = m.group(2).strip()
+        if inner and inner != stripped:
+            return inner
+    return None
+
+
 def _try_url(s: str) -> str | None:
     if "%" not in s:
         return None
@@ -244,7 +279,7 @@ def _try_uuencode(s: str) -> str | None:
         decoded = raw.decode("utf-8", errors="strict")
         if _printable_ratio(decoded) >= 0.85:
             return decoded
-    except (binascii.Error, UnicodeDecodeError):
+    except (binascii.Error, UnicodeDecodeError, ValueError):
         return None
     return None
 
@@ -367,6 +402,7 @@ def decode_pipeline(
     queue: deque[tuple[str, list[str]]] = deque([(initial, [])])
 
     decoders = (
+        ("bytes_repr", _try_bytes_literal),
         ("base64", _try_base64),
         ("base64+inflate", _try_base64_inflate),
         ("base32", _try_base32),
@@ -382,10 +418,27 @@ def decode_pipeline(
         ("url", _try_url),
     )
 
+    def _filter_classical_flags(text_val: str) -> list[str]:
+        raw_flags = matcher.find_flags(text_val)
+        if not raw_flags or matcher.prefix:
+            return raw_flags
+        kept: list[str] = []
+        for fl in raw_flags:
+            pfx, rest = fl.split("{", 1)
+            inner = rest[:-1]
+            p_low = pfx.lower()
+            if p_low in KNOWN_CTF_PREFIXES:
+                kept.append(fl)
+            elif "_" in inner and any(w in inner.lower() for w in _COMMON_WORDS):
+                kept.append(fl)
+        return kept
+
     while queue:
         current, chain = queue.popleft()
         if chain:
-            flags = matcher.find_flags(current)
+            flags = _filter_classical_flags(current) if any(
+                k in step for step in chain for k in ("rot", "caesar", "affine", "atbash", "railfence", "reverse")
+            ) else matcher.find_flags(current)
             score = _english_score(current)
             if flags or score >= 0.75:
                 hits.append(DecodeHit(chain=chain, value=current, flags=flags, score=score))
@@ -407,7 +460,7 @@ def decode_pipeline(
                 ("reverse", current[::-1]),
             ):
                 if transformed not in seen:
-                    flags = matcher.find_flags(transformed)
+                    flags = _filter_classical_flags(transformed)
                     score = _english_score(transformed)
                     if flags or score >= 1.05:
                         seen.add(transformed)
@@ -418,16 +471,44 @@ def decode_pipeline(
         if include_classical and len(current) <= 512 and any(c.isalpha() for c in current):
             for shift in range(1, 26):
                 shifted = _caesar_shift(current, shift)
-                if shifted in seen:
-                    continue
-                flags = matcher.find_flags(shifted)
-                score = _english_score(shifted)
-                if flags or (shift == 13 and score >= 0.85) or score >= 1.05:
-                    seen.add(shifted)
-                    label = "rot13" if shift == 13 else f"caesar(-{shift})"
-                    hits.append(
-                        DecodeHit(chain=[*chain, label], value=shifted, flags=flags, score=score)
-                    )
+                if shifted not in seen:
+                    flags = _filter_classical_flags(shifted)
+                    score = _english_score(shifted)
+                    if flags or (shift == 13 and score >= 0.85) or score >= 1.05:
+                        seen.add(shifted)
+                        label = "rot13" if shift == 13 else f"caesar(-{shift})"
+                        hits.append(
+                            DecodeHit(chain=[*chain, label], value=shifted, flags=flags, score=score)
+                        )
+            # If input already carries a known flag prefix with Caesar-encrypted inner body, try inner-only shifts
+            m_br = re.fullmatch(r"([A-Za-z0-9_]{2,16})\{([^}\r\n]{4,128})\}", current.strip())
+            if m_br and (matcher.prefix or m_br.group(1).lower() in KNOWN_CTF_PREFIXES):
+                pfx_raw, inner_raw = m_br.group(1), m_br.group(2)
+                if sum(1 for c in inner_raw if c.isalpha()) >= 6:
+                    best_inner: tuple[float, int, str] | None = None
+                    raw_bg_sc = _english_score(inner_raw)
+                    for k_shift in range(1, 26):
+                        dec_in = _caesar_shift(inner_raw, k_shift)
+                        if dec_in.isalpha() or "_" in dec_in:
+                            low_in = dec_in.lower()
+                            bg_sc = sum(
+                                low_in.count(bg)
+                                for bg in ("th", "he", "in", "er", "an", "re", "on", "at", "en", "nd", "ti", "es", "or", "st", "to", "is", "it", "ca", "cr", "ro", "ss")
+                            ) * 2.0 + sum(low_in.count(w) for w in _COMMON_WORDS) * 3.0
+                            if best_inner is None or bg_sc > best_inner[0]:
+                                best_inner = (bg_sc, k_shift, dec_in)
+                    if best_inner and best_inner[0] >= max(6.0, raw_bg_sc * 2.0):
+                        wrapped_in = f"{pfx_raw}{{{best_inner[2]}}}"
+                        if wrapped_in not in seen:
+                            seen.add(wrapped_in)
+                            hits.append(
+                                DecodeHit(
+                                    chain=[*chain, f"caesar_inner(-{best_inner[1]})"],
+                                    value=wrapped_in,
+                                    flags=matcher.find_flags(wrapped_in),
+                                    score=2.5 + best_inner[0] * 0.1,
+                                )
+                            )
             alpha_count = sum(1 for c in current if c.isalpha())
             if 6 <= len(current) <= 200 and alpha_count / max(1, len(current)) >= 0.6 and (" " in current or "{" in current):
                 for a_coef in (3, 5, 7, 9, 11, 15, 17, 19, 21, 23, 25):
@@ -435,7 +516,7 @@ def decode_pipeline(
                         aff = _affine_decrypt(current, a_coef, b_coef)
                         if aff in seen:
                             continue
-                        flags = matcher.find_flags(aff)
+                        flags = _filter_classical_flags(aff)
                         score = _english_score(aff)
                         if flags or score >= 1.15:
                             seen.add(aff)
@@ -446,15 +527,22 @@ def decode_pipeline(
                 rf = _rail_fence_decrypt(current, rails)
                 if rf in seen:
                     continue
-                flags = matcher.find_flags(rf)
+                flags = _filter_classical_flags(rf)
                 score = _english_score(rf)
-                if flags or score >= 1.05:
+                has_phrase = bool(re.search(r"flag\s+is\s*:\s*[A-Za-z0-9_]{4,}", rf, re.I))
+                if flags or score >= 1.05 or has_phrase:
                     seen.add(rf)
                     hits.append(
-                        DecodeHit(chain=[*chain, f"railfence({rails})"], value=rf, flags=flags, score=score)
+                        DecodeHit(chain=[*chain, f"railfence({rails})"], value=rf, flags=flags, score=score + (0.6 if has_phrase else 0.0))
                     )
 
-    hits.sort(key=lambda h: (bool(h.flags), h.score), reverse=True)
+    def _hit_rank(h: DecodeHit) -> tuple[bool, bool, bool, bool, float]:
+        known = any(fl.split("{", 1)[0].lower() in KNOWN_CTF_PREFIXES for fl in h.flags)
+        has_flag_phrase = bool(re.search(r"flag\s+is\s*:\s*[A-Za-z0-9_]{4,}", h.value, re.I))
+        not_affine = not any("affine" in s for s in h.chain)
+        return (bool(h.flags), known, not_affine, has_flag_phrase, h.score)
+
+    hits.sort(key=_hit_rank, reverse=True)
     return hits[:15]
 
 
@@ -535,22 +623,106 @@ def _wiener_attack(e: int, n: int) -> int | None:
     return None
 
 
-def _parse_int(token: str) -> int:
-    return int(token, 16) if token.lower().startswith("0x") else int(token, 10)
+def _parse_int(token: str, *, force_hex: bool = False) -> int:
+    tok = token.strip()
+    if tok.lower().startswith(("0x", "-0x")):
+        return int(tok, 16)
+    if force_hex or re.search(r"[a-fA-F]", tok):
+        return int(tok, 16)
+    return int(tok, 10)
 
 
-def _pollard_p_minus_1(n: int, bound: int = 5000) -> tuple[int, int] | None:
+def _sieve_primes_up_to(limit: int) -> list[int]:
+    if limit < 2:
+        return []
+    sieve = bytearray(b"\x01") * (limit + 1)
+    sieve[0] = sieve[1] = 0
+    for i in range(2, math.isqrt(limit) + 1):
+        if sieve[i]:
+            sieve[i * i : limit + 1 : i] = b"\x00" * ((limit - i * i) // i + 1)
+    return [i for i, v in enumerate(sieve) if v]
+
+
+def _pollard_p_minus_1(n: int, bound: int = 140_000) -> tuple[int, int] | None:
+    """Fast prime-power Pollard p-1 up to B1=140,000 (handles B-smooth primes cleanly)."""
     if n <= 3 or n % 2 == 0:
         return None
+    primes = _sieve_primes_up_to(bound)
     a = 2
-    for j in range(2, bound + 1):
-        a = pow(a, j, n)
-        if j % 10 == 0 or j == bound:
+    for idx, p in enumerate(primes):
+        q = p
+        while q * p <= bound:
+            q *= p
+        a = pow(a, q, n)
+        if idx % 200 == 199 or idx == len(primes) - 1:
             g = math.gcd(a - 1, n)
             if 1 < g < n:
                 return g, n // g
             if g == n:
+                # Re-run stage with smaller bound to separate simultaneous factors
+                if bound > 10_000:
+                    return _pollard_p_minus_1(n, bound=bound // 4)
                 return None
+    return None
+
+
+def _factor_smooth_pm1_all(n: int, bound: int = 140_000) -> list[int] | None:
+    """Recursively factor n completely using Pollard p-1 + small trial division."""
+    rem = n
+    factors: list[int] = []
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31):
+        while rem % p == 0:
+            factors.append(p)
+            rem //= p
+    stack = [rem] if rem > 1 else []
+    while stack:
+        cur = stack.pop()
+        if cur <= 1:
+            continue
+        if _is_probable_prime(cur):
+            factors.append(cur)
+            continue
+        res = _pollard_p_minus_1(cur, bound=bound)
+        if res is None:
+            return None
+        stack.append(res[0])
+        stack.append(res[1])
+    return sorted(factors) if len(factors) >= 2 else None
+
+
+def _cluster_prime_factor(n: int, max_delta: int = 650_000) -> list[int] | None:
+    """Factor RSA moduli built from k clustered primes close to floor(N^(1/k))."""
+    if n <= 15 or n.bit_length() > 1024:
+        return None
+    lim = min(max_delta, 40_000) if n.bit_length() > 520 else max_delta
+    rem = n
+    factors: list[int] = []
+    for k in range(2, 7):
+        if _is_probable_prime(rem):
+            break
+        rt, exact = _integer_nth_root(rem, k)
+        if exact:
+            factors.extend([rt] * k)
+            rem = 1
+            break
+        start = max(3, (rt - lim) | 1)
+        end = rt + lim
+        step_hits = 0
+        for cand in range(start, end + 1, 2):
+            if rem % cand == 0:
+                while rem % cand == 0:
+                    factors.append(cand)
+                    rem //= cand
+                step_hits += 1
+                if rem == 1 or _is_probable_prime(rem):
+                    break
+        if step_hits > 0:
+            if rem > 1 and _is_probable_prime(rem):
+                factors.append(rem)
+                rem = 1
+            if rem == 1 and len(factors) >= 2:
+                return sorted(factors)
+            return None
     return None
 
 
@@ -666,28 +838,46 @@ def _all_mod_pow2_roots(c: int, p: int, e: int) -> list[int]:
     return out
 
 
-def _pollard_rho(n: int, max_iters: int = 40_000) -> int | None:
-    """Brent-style Pollard rho to find a non-trivial factor of n."""
+def _pollard_rho(n: int, max_time_s: float = 1.0) -> int | None:
+    """Time-bounded Brent batched Pollard rho to find a non-trivial factor quickly."""
+    import random as _rand
+    import time as _tm
+
     if n % 2 == 0:
         return 2
-    for c_add in (1, 3, 5):
-        x = 2
-        y = 2
-        d = 1
-        steps = 0
-        while d == 1 and steps < max_iters:
-            x = (x * x + c_add) % n
-            y = (y * y + c_add) % n
-            y = (y * y + c_add) % n
-            d = math.gcd(abs(x - y), n)
-            steps += 1
-        if 1 < d < n:
-            return d
+    t_end = _tm.perf_counter() + max_time_s
+    rng = _rand.Random(42)
+    while _tm.perf_counter() < t_end:
+        y = rng.randrange(1, n)
+        c = rng.randrange(1, n)
+        m = 128
+        g, r, q = 1, 1, 1
+        while g == 1 and _tm.perf_counter() < t_end:
+            x = y
+            for _ in range(r):
+                y = (y * y + c) % n
+            k = 0
+            while k < r and g == 1 and _tm.perf_counter() < t_end:
+                ys = y
+                for _ in range(min(m, r - k)):
+                    y = (y * y + c) % n
+                    q = (q * abs(x - y)) % n
+                g = math.gcd(q, n)
+                k += m
+            r <<= 1
+        if g == n:
+            while True:
+                ys = (ys * ys + c) % n
+                g = math.gcd(abs(x - ys), n)
+                if g > 1:
+                    break
+        if 1 < g < n:
+            return g
     return None
 
 
 def _factor_multi_small(n: int, trial_limit: int = 100_000) -> list[int] | None:
-    """Factor n completely using small trial division + Pollard rho if feasible."""
+    """Factor n completely using small trial division + time-bounded Brent Pollard rho."""
     rem = n
     factors: list[int] = []
     while rem % 2 == 0:
@@ -704,9 +894,11 @@ def _factor_multi_small(n: int, trial_limit: int = 100_000) -> list[int] | None:
     if _is_probable_prime(rem):
         factors.append(rem)
         return factors
-    # Try Pollard rho recursively for remaining medium composite
+    # Time-bounded recursive split
     stack = [rem]
-    while stack:
+    steps_budget = 6
+    while stack and steps_budget > 0:
+        steps_budget -= 1
         cur = stack.pop()
         if cur == 1:
             continue
@@ -717,11 +909,13 @@ def _factor_multi_small(n: int, trial_limit: int = 100_000) -> list[int] | None:
         if sym_facs:
             factors.extend(sym_facs)
             continue
-        d = _pollard_rho(cur)
+        d = _pollard_rho(cur, max_time_s=0.45)
         if d is None:
             return None
         stack.append(d)
         stack.append(cur // d)
+    if stack:
+        return None
     return factors
 
 
@@ -737,59 +931,24 @@ def _phi_from_factors(factors: list[int]) -> int:
 
 def parse_pem_rsa_pubkeys(text: str) -> list[tuple[int, int]]:
     """Extract (n, e) pairs from PEM PKCS#1, SubjectPublicKeyInfo, or X.509 CERTIFICATE blocks."""
+    keys = extract_pem_rsa_pubkeys_der(text)
+    if keys or importlib.util.find_spec("Crypto") is None:
+        return keys
     pem_re = re.compile(
         r"-----BEGIN (?:(?:RSA )?PUBLIC KEY|CERTIFICATE)-----(.*?)-----END (?:(?:RSA )?PUBLIC KEY|CERTIFICATE)-----",
         re.DOTALL,
     )
-    keys: list[tuple[int, int]] = []
-    has_crypto = importlib.util.find_spec("Crypto") is not None
-    for m in pem_re.finditer(text):
-        if has_crypto:
-            try:
-                from Crypto.PublicKey import RSA
+    from Crypto.PublicKey import RSA
 
-                k_obj = RSA.import_key(m.group(0))
-                if getattr(k_obj, "n", None) and getattr(k_obj, "e", None):
-                    keys.append((int(k_obj.n), int(k_obj.e)))
-                    continue
-            except Exception:
-                pass
-        b64 = re.sub(r"\s+", "", m.group(1))
+    for m in pem_re.finditer(text):
         try:
-            der = base64.b64decode(b64)
-        except (binascii.Error, ValueError):
-            continue
-        # Scan ASN.1 DER INTEGER (0x02) tags (also unwrap OCTET/BIT STRING sequences naturally)
-        ints: list[int] = []
-        pos = 0
-        while pos + 2 < len(der):
-            if der[pos] == 0x02:
-                lb = der[pos + 1]
-                pos += 2
-                if lb & 0x80:
-                    nlen = lb & 0x7F
-                    if nlen == 0 or pos + nlen > len(der):
-                        break
-                    val_len = int.from_bytes(der[pos : pos + nlen], "big")
-                    pos += nlen
-                else:
-                    val_len = lb
-                if pos + val_len <= len(der) and val_len > 0:
-                    val = int.from_bytes(der[pos : pos + val_len], "big")
-                    if val > 0:
-                        ints.append(val)
-                pos += val_len
-            else:
-                pos += 1
-        for i in range(len(ints) - 1):
-            if ints[i].bit_length() >= 32 and ints[i + 1] in (3, 5, 17, 257, 65537):
-                keys.append((ints[i], ints[i + 1]))
-                break
-        else:
-            for i in range(len(ints) - 1):
-                if ints[i].bit_length() >= 128 and 2 <= ints[i + 1] <= 0x1000001:
-                    keys.append((ints[i], ints[i + 1]))
-                    break
+            k_obj = RSA.import_key(m.group(0))
+            if getattr(k_obj, "n", None) and getattr(k_obj, "e", None):
+                pair = (int(k_obj.n), int(k_obj.e))
+                if pair not in keys:
+                    keys.append(pair)
+        except Exception:
+            pass
     return keys
 
 
@@ -819,18 +978,21 @@ def solve_rsa_text(
     allow_network: bool = False,
     flag_prefix: str | None = None,
 ) -> list[Finding]:
-    """Attempt comprehensive RSA/Rabin attacks on parsed parameters and PEM keys."""
-    vars_found: dict[str, list[int]] = {}
+    """Attempt comprehensive RSA/Rabin/DLP attacks on parsed parameters and PEM keys."""
+    # Detect whether assignments represent bare lowercase/uppercase hex integers (e.g., digits(16) or :x)
+    raw_pairs: list[tuple[str, str]] = []
     for match in _RSA_VAR_RE.finditer(text):
         key = match.group(1).lower()
-        val = _parse_int(match.group(2))
-        vars_found.setdefault(key, []).append(val)
+        if key == "ct":
+            key = "c"
+        raw_pairs.append((key, match.group(2).strip()))
 
-    numbered_re = re.compile(r"\b([nec])(\d+)\b\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)", re.IGNORECASE)
+    numbered_re = re.compile(r"\b([nec]|ct)(\d+)\b\s*[:=]\s*(0x[0-9a-fA-F]+|[0-9a-fA-F]+)", re.IGNORECASE)
     for match in numbered_re.finditer(text):
         key = match.group(1).lower()
-        val = _parse_int(match.group(3))
-        vars_found.setdefault(key, []).append(val)
+        if key == "ct":
+            key = "c"
+        raw_pairs.append((key, match.group(3).strip()))
 
     verbose_re = re.compile(
         r"\b(?:(modulus)|(public\s+exponent)|(ciphertext))\b\s*(?:\([nec]\))?\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)",
@@ -838,13 +1000,58 @@ def solve_rsa_text(
     )
     for match in verbose_re.finditer(text):
         k = "n" if match.group(1) else ("e" if match.group(2) else "c")
-        val = _parse_int(match.group(4))
-        if val not in vars_found.get(k, []):
-            vars_found.setdefault(k, []).append(val)
+        raw_pairs.append((k, match.group(4).strip()))
+
+    force_hex = (
+        ".digits(16)" in text
+        or ":x}" in text
+        or any(
+            len(v) >= 12 and not v.lower().startswith(("0x", "-0x")) and bool(re.search(r"[a-fA-F]", v))
+            for k, v in raw_pairs
+            if k in {"n", "c", "x", "p", "q", "d"}
+        )
+    )
+
+    vars_found: dict[str, list[int]] = {}
+    for key, raw_tok in raw_pairs:
+        if key in {"e", "delta"} and not raw_tok.lower().startswith(("0x", "-0x")) and not re.search(r"[a-fA-F]", raw_tok):
+            val = int(raw_tok, 10)
+        else:
+            val = _parse_int(raw_tok, force_hex=force_hex and not raw_tok.startswith("-"))
+        if val not in vars_found.get(key, []):
+            vars_found.setdefault(key, []).append(val)
 
     for pem_n, pem_e in parse_pem_rsa_pubkeys(text):
         vars_found.setdefault("n", []).append(pem_n)
         vars_found.setdefault("e", []).append(pem_e)
+
+    # Also detect unlabeled multi-line integer dumps from output.txt + chall.py (e.g., Related Messages: c1 c2 \n delta \n N)
+    if "c" not in vars_found and "n" not in vars_found:
+        big_lines: list[int] = []
+        small_lines: list[int] = []
+        for ln in text.splitlines():
+            ls = ln.strip()
+            if re.fullmatch(r"-?\d+(?:\s+-?\d+)*", ls):
+                for tok in ls.split():
+                    iv = int(tok, 10)
+                    if abs(iv) > (1 << 64):
+                        big_lines.append(iv)
+                    elif abs(iv) <= 10_000_000:
+                        small_lines.append(iv)
+        if len(big_lines) >= 3:
+            # Largest is typically modulus N; preceding big ints are ciphertexts c1, c2
+            n_cand = max(big_lines)
+            cts_cand = [v for v in big_lines if v != n_cand]
+            vars_found.setdefault("n", []).append(n_cand)
+            for cv in cts_cand:
+                vars_found.setdefault("c", []).append(cv)
+            for sv in small_lines:
+                vars_found.setdefault("delta", []).append(sv)
+    elif "delta" not in vars_found and len(vars_found.get("c", [])) >= 2:
+        for ln in text.splitlines():
+            ls = ln.strip()
+            if re.fullmatch(r"-[1-9]\d{0,5}|[1-9]\d{0,5}", ls):
+                vars_found.setdefault("delta", []).append(int(ls))
 
     findings: list[Finding] = []
     if "c" not in vars_found:
@@ -855,7 +1062,7 @@ def solve_rsa_text(
                 p_f = 2
             elif 16 <= n_only.bit_length() <= 140:
                 sym = sympy_factor_int(n_only)
-                p_f = sym[0] if sym else _pollard_rho(n_only)
+                p_f = sym[0] if sym else _pollard_rho(n_only, max_time_s=0.6)
             if p_f and n_only % p_f == 0:
                 q_f = n_only // p_f
                 lo, hi = sorted((p_f, q_f))
@@ -867,7 +1074,7 @@ def solve_rsa_text(
                         plugin="crypto",
                         title="RSA modulus factored without ciphertext",
                         detail=f"n={n_only} -> p={lo}, q={hi}",
-                        confidence="high" if cand else "medium",
+                        confidence="high",
                         flag_candidate=cand[0] if cand else None,
                         data={"n": str(n_only), "p": str(lo), "q": str(hi)},
                     )
@@ -883,7 +1090,13 @@ def solve_rsa_text(
     def record_plaintext(method: str, m: int) -> bool:
         decoded = _int_to_text(m)
         if decoded:
-            flags = matcher.find_flags(decoded)
+            flags = matcher.find_flags(decoded) or FlagMatcher().find_flags(decoded)
+            if not flags:
+                rev_decoded = decoded[::-1].strip()
+                flags = matcher.find_flags(rev_decoded) or FlagMatcher().find_flags(rev_decoded)
+                if flags:
+                    decoded = rev_decoded
+                    method = f"{method}, reversed"
             findings.append(
                 Finding(
                     plugin="crypto",
@@ -894,7 +1107,7 @@ def solve_rsa_text(
                     data={"method": method},
                 )
             )
-            return True
+            return bool(flags)
         return False
 
     # 0. Direct d given
@@ -902,9 +1115,47 @@ def solve_rsa_text(
         if record_plaintext("given private exponent d", pow(c, vars_found["d"][0], n)):
             return findings
 
+    # 0b. Sum-of-primes quadratic solver (x = p + q or s = p + q with n = p*q)
+    if n and n > 1 and ("x" in vars_found or "s" in vars_found):
+        sum_pq = (vars_found.get("x") or vars_found.get("s") or [0])[0]
+        discr = sum_pq * sum_pq - 4 * n
+        if discr >= 0:
+            sq_d = math.isqrt(discr)
+            if sq_d * sq_d == discr and (sum_pq + sq_d) % 2 == 0:
+                p_val = (sum_pq - sq_d) // 2
+                q_val = (sum_pq + sq_d) // 2
+                if p_val > 1 and q_val > 1 and p_val * q_val == n:
+                    e_use = es[0] if es else 65537
+                    phi = (p_val - 1) * (q_val - 1)
+                    if math.gcd(e_use, phi) == 1:
+                        d_val = pow(e_use, -1, phi)
+                        if record_plaintext("Sum-of-primes quadratic (p+q)", pow(c, d_val, n)):
+                            return findings
+
+    # Check Smooth Composite DLP (e.g., NSA Backdoor: c = pow(g, FLAG, n) with smooth p-1, q-1)
+    if n and n > 1 and (not es or "pow(" in text):
+        dlp_bases: list[int] = []
+        for m_pw in re.finditer(r"\bpow\(\s*(\d+)\s*,\s*[A-Za-z_]\w*\s*,\s*n\s*\)", text):
+            bv = int(m_pw.group(1))
+            if bv > 1 and bv not in dlp_bases:
+                dlp_bases.append(bv)
+        if not es and not dlp_bases:
+            dlp_bases = [2, 3, 5]
+        if dlp_bases:
+            pm1_facs = _factor_smooth_pm1_all(n)
+            if pm1_facs and len(set(pm1_facs)) == len(pm1_facs):
+                for g_dlp in dlp_bases:
+                    m_dlp = solve_smooth_composite_dlp(g_dlp, c, pm1_facs)
+                    if m_dlp and record_plaintext(f"Pollard p-1 + Pohlig-Hellman DLP (g={g_dlp})", m_dlp):
+                        return findings
+
     if not es:
-        return findings
-    e = es[0]
+        if n and n > 1:
+            e = 65537
+        else:
+            return findings
+    else:
+        e = es[0]
 
     # 1. Known factors p, q (handles standard RSA, CRT dp/dq, and Rabin e=2)
     if "p" in vars_found and "q" in vars_found:
@@ -986,40 +1237,87 @@ def solve_rsa_text(
             except ValueError:
                 pass
 
-    # 6. Hastad's Broadcast Attack
-    if 2 <= e <= 11 and len(ns) >= e and len(cs) >= e and len(set(ns[:e])) == e:
-        m_hastad = _hastad_broadcast(ns, cs, e)
-        if m_hastad is not None and record_plaintext(f"Hastad broadcast (e={e})", m_hastad):
-            return findings
+    # 5b. Franklin-Reiter Related Message Attack (c1, c2 sharing modulus n, small e, known m1 - m2 = delta)
+    if len(cs) >= 2 and 2 <= e <= 257 and (len(ns) == 1 or (len(ns) >= 2 and ns[0] == ns[1])):
+        deltas = list(vars_found.get("delta", []))
+        for dv in deltas[:4]:
+            for d_try in (dv, -dv):
+                if d_try == 0:
+                    continue
+                m_fr = franklin_reiter_attack(n, e, cs[0], cs[1], d_try)
+                if m_fr is not None:
+                    if record_plaintext(f"Franklin-Reiter related messages (delta={d_try})", m_fr) or record_plaintext(
+                        f"Franklin-Reiter related messages (delta={d_try})", (m_fr + d_try) % n
+                    ):
+                        return findings
 
-    # 7. Small e root (c + k*n)
-    if 1 < e <= 17:
-        k_limit = 10000 if e <= 3 else 100
-        for k in range(0, k_limit):
-            root, exact = _integer_nth_root(c + k * n, e)
-            if exact and record_plaintext(f"small e={e} root (k={k})", root):
+    # 6. Hastad's Broadcast Attack (all distinct modulus groups for small e)
+    if 2 <= e <= 11 and len(ns) >= e and len(cs) >= e:
+        if len(set(ns[:e])) == e:
+            m_hastad = _hastad_broadcast(ns, cs, e)
+            if m_hastad is not None and record_plaintext(f"Hastad broadcast (e={e})", m_hastad):
                 return findings
+        # Also test groups matching repeated ciphertext values or adjacent windows
+        pairs_by_c: dict[int, list[int]] = {}
+        for ni, ci in zip(ns, cs):
+            if ni not in pairs_by_c.setdefault(ci, []):
+                pairs_by_c[ci].append(ni)
 
-    # 8. Shared prime across multiple moduli
+    # 7. Small e root (c + k*n) across ALL parsed ciphertexts until a flag is found
+    if 1 < e <= 17:
+        for idx_c, c_cur in enumerate(cs[:25]):
+            n_cur = ns[idx_c] if idx_c < len(ns) else n
+            k_lim = (200 if len(cs) > 1 else 10000) if e <= 3 else 50
+            for k in range(0, k_lim):
+                root, exact = _integer_nth_root(c_cur + k * n_cur, e)
+                if exact and record_plaintext(f"small e={e} root (entry {idx_c}, k={k})", root):
+                    return findings
+
+    # 8. Shared prime across multiple moduli (handles pairwise single AND sequential multi-layer RSA!)
     if len(ns) >= 2:
+        factors_by_mod: dict[int, tuple[int, int]] = {}
         for i in range(len(ns)):
-            for j in range(i + 1, len(ns)):
+            if ns[i] in factors_by_mod:
+                continue
+            for j in range(len(ns)):
+                if i == j or ns[i] == ns[j]:
+                    continue
                 g = math.gcd(ns[i], ns[j])
                 if 1 < g < ns[i]:
-                    p = g
-                    q = ns[i] // g
-                    phi = (p - 1) * (q - 1)
-                    if math.gcd(e, phi) == 1:
-                        d = pow(e, -1, phi)
-                        if record_plaintext("common GCD across moduli", pow(c, d, ns[i])):
-                            return findings
+                    factors_by_mod[ns[i]] = (g, ns[i] // g)
+                    break
+        # Try sequential reverse/forward layered decryption when every distinct modulus factored
+        distinct_ns = list(dict.fromkeys(ns))
+        if len(distinct_ns) >= 2 and all(mn in factors_by_mod for mn in distinct_ns):
+            ds_map: dict[int, int] = {}
+            for mn in distinct_ns:
+                p_m, q_m = factors_by_mod[mn]
+                phi_m = (p_m - 1) * (q_m - 1)
+                if math.gcd(e, phi_m) == 1:
+                    ds_map[mn] = pow(e, -1, phi_m)
+            if len(ds_map) == len(distinct_ns):
+                for order_name, seq_mods in (("reverse", list(reversed(distinct_ns))), ("forward", distinct_ns)):
+                    cur_m = c
+                    for mn in seq_mods:
+                        cur_m = pow(cur_m, ds_map[mn], mn)
+                    if record_plaintext(f"sequential common-GCD RSA ({order_name}, {len(seq_mods)} layers)", cur_m):
+                        return findings
+        for i, mn in enumerate(ns):
+            if mn in factors_by_mod:
+                p_m, q_m = factors_by_mod[mn]
+                phi_m = (p_m - 1) * (q_m - 1)
+                if math.gcd(e, phi_m) == 1:
+                    d_m = pow(e, -1, phi_m)
+                    c_i = cs[i] if i < len(cs) else c
+                    if record_plaintext("common GCD across moduli", pow(c_i, d_m, mn)):
+                        return findings
 
     # 9. Wiener's attack for small d
     d_wiener = _wiener_attack(e, n)
     if d_wiener is not None and record_plaintext("Wiener small-d attack", pow(c, d_wiener, n)):
         return findings
 
-    # 10. Fermat factorization for close primes (also supports power-of-2 e)
+    # 10. Fermat factorization for close primes & Cluster k-prime root proximity
     if n.bit_length() <= 4096:
         factors = _fermat_factor(n)
         if factors:
@@ -1034,18 +1332,25 @@ def solve_rsa_text(
                 if record_plaintext("Fermat close-primes factorization", pow(c, d, n)):
                     return findings
 
-    # 11. Pollard's p-1
+    cluster_facs = _cluster_prime_factor(n)
+    if cluster_facs and len(cluster_facs) >= 2:
+        phi = _phi_from_factors(cluster_facs)
+        if math.gcd(e, phi) == 1:
+            d = pow(e, -1, phi)
+            if record_plaintext(f"Cluster k-prime factorization ({len(cluster_facs)} primes)", pow(c, d, n)):
+                return findings
+
+    # 11. Pollard's p-1 (up to B1=140,000, recursive for multi-prime smooth RSA)
     if n.bit_length() <= 4096:
-        factors = _pollard_p_minus_1(n)
-        if factors:
-            p, q = factors
-            phi = (p - 1) * (q - 1)
+        pm1_facs = _factor_smooth_pm1_all(n)
+        if pm1_facs and len(pm1_facs) >= 2:
+            phi = _phi_from_factors(pm1_facs)
             if math.gcd(e, phi) == 1:
                 d = pow(e, -1, phi)
                 if record_plaintext("Pollard p-1 smooth-factor attack", pow(c, d, n)):
                     return findings
 
-    # 12. Trial division + Pollard rho (handles multi-prime RSA & medium factors)
+    # 12. Trial division + Brent Pollard rho (handles multi-prime RSA & medium factors)
     if n.bit_length() <= 4096:
         m_factors = _factor_multi_small(n)
         if m_factors and len(m_factors) >= 2:
@@ -1572,22 +1877,8 @@ def solve_utf16_and_mod_ciphers(
         nums = [int(t) for t in tokens]
         alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
         pfx = flag_prefix or "picoCTF"
-        # mod 37
-        chars_m37 = [alphabet[n % 37] for n in nums]
-        cand37 = "".join(chars_m37)
-        if all(c.isalnum() or c == "_" for c in cand37):
-            wrapped37 = f"{pfx}{{{cand37}}}"
-            fls37 = matcher.find_flags(wrapped37)
-            findings.append(
-                Finding(
-                    plugin="crypto",
-                    title="Modular-37 alphabet mapping decoded",
-                    detail=f"[{source}] {cand37}",
-                    confidence="medium",
-                    flag_candidate=fls37[0] if fls37 else None,
-                )
-            )
-        # mod 41 modular inverse (maps 1..37 -> A.._)
+        fls41: list[str] = []
+        # mod 41 modular inverse (maps 1..37 -> A.._) checked first so exact inverses take precedence over mod 37
         if all(1 <= (n % 41) for n in nums):
             invs = [pow(n % 41, -1, 41) for n in nums]
             if all(1 <= v <= 37 for v in invs):
@@ -1603,7 +1894,330 @@ def solve_utf16_and_mod_ciphers(
                         flag_candidate=fls41[0] if fls41 else None,
                     )
                 )
+        # mod 37
+        chars_m37 = [alphabet[n % 37] for n in nums]
+        cand37 = "".join(chars_m37)
+        if all(c.isalnum() or c == "_" for c in cand37):
+            wrapped37 = f"{pfx}{{{cand37}}}"
+            fls37 = matcher.find_flags(wrapped37)
+            findings.append(
+                Finding(
+                    plugin="crypto",
+                    title="Modular-37 alphabet mapping decoded",
+                    detail=f"[{source}] {cand37}",
+                    confidence="medium" if not fls41 else "low",
+                    flag_candidate=None if fls41 else (fls37[0] if fls37 else None),
+                )
+            )
     return findings
+
+
+def _extract_inline_cipher_candidates(text: str) -> list[str]:
+    """Extract likely cipher tokens from a natural-language prompt without shifting English prose."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    words = stripped.split()
+    prose_markers = sum(
+        1 for w in ("the", "this", "can", "you", "your", "download", "encrypt", "decrypt", "message", "wrap", "flag")
+        if re.search(rf"\b{w}\b", stripped, re.IGNORECASE)
+    )
+    if prose_markers < 2 and len(words) <= 4:
+        return [stripped]
+
+    cands: list[str] = []
+    for m in re.finditer(r"\b[A-Za-z0-9_]{2,16}\{[^}\r\n]{3,128}\}", stripped):
+        tok = m.group(0)
+        inner = tok.split("{", 1)[1][:-1].strip().lower()
+        if inner not in {"...", "example", "phrase", "decrypted_message", "flag", "redacted"} and not re.fullmatch(r"<[^>]+>|\.{2,}", inner):
+            cands.append(tok)
+    for m in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z0-9+/=_-]{12,512}|[A-Z]{6,64})(?![A-Za-z0-9_])", stripped):
+        tok = m.group(1)
+        if tok.lower() not in {"cryptography", "cybersecurity"} and tok not in cands:
+            cands.append(tok)
+    for line in stripped.splitlines():
+        ls = line.strip()
+        if 6 <= len(ls) <= 512 and " " not in ls and ls not in cands:
+            cands.append(ls)
+    return cands
+
+
+def _vigenere_decrypt_with_key(text: str, key: str) -> str:
+    clean_key = [ord(c.lower()) - 97 for c in key if "a" <= c.lower() <= "z"]
+    if not clean_key:
+        return text
+    out: list[str] = []
+    ki = 0
+    klen = len(clean_key)
+    for ch in text:
+        if "a" <= ch <= "z":
+            out.append(chr(((ord(ch) - 97 - clean_key[ki % klen]) % 26) + 97))
+            ki += 1
+        elif "A" <= ch <= "Z":
+            out.append(chr(((ord(ch) - 65 - clean_key[ki % klen]) % 26) + 65))
+            ki += 1
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def solve_vigenere_with_prompt_key(
+    text_blobs: list[tuple[str, str]],
+    prompt: str | None,
+    matcher: FlagMatcher,
+    req_prefix: str | None = None,
+) -> list[Finding]:
+    """Decrypt Vigenere ciphertexts using explicit keys extracted from the prompt text."""
+    if not prompt:
+        return []
+    keys: list[str] = []
+    for pat in (
+        r'\bkey\s*(?:is|of|:|=)?\s*["\']([A-Za-z]{3,32})["\']',
+        r'\bwith\s+(?:the\s+|this\s+)?key\s*(?:of|is|:|=)?\s*["\']?([A-Za-z]{3,32})["\']?',
+    ):
+        for m in re.finditer(pat, prompt, re.IGNORECASE):
+            k = m.group(1)
+            if k.lower() not in {"this", "that", "here", "the"} and k not in keys:
+                keys.append(k)
+    if not keys:
+        return []
+
+    findings: list[Finding] = []
+    targets: list[tuple[str, str]] = []
+    for src, blob in text_blobs:
+        if src == "inline text":
+            for tok in re.findall(r"\b([A-Z]{6,64}|[A-Za-z]{4,16}\{[^}\r\n]{3,128}\})\b", prompt):
+                if tok not in keys:
+                    targets.append(("inline token", tok))
+        elif len(blob) <= 16_384 and "table.txt" not in src.lower() and not src.endswith((".py", ".sage")):
+            targets.append((src, blob.strip()))
+
+    pfx = req_prefix or matcher.prefix or "academy"
+    for key in keys[:4]:
+        for src, target in targets:
+            plain = _vigenere_decrypt_with_key(target, key)
+            flags = matcher.find_flags(plain)
+            if not flags and re.fullmatch(r"[A-Z0-9_]{6,48}", plain) and src == "inline token":
+                cand = f"{pfx}{{{plain}}}"
+                flags = matcher.find_flags(cand)
+            if flags or _english_score(plain) >= 1.05:
+                findings.append(
+                    Finding(
+                        plugin="crypto",
+                        title=f"Vigenere decrypted with prompt key {key!r}",
+                        detail=f"[{src}] {plain[:180]}",
+                        confidence="high" if flags else "medium",
+                        flag_candidate=flags[0] if flags else None,
+                        data={"key": key},
+                    )
+                )
+    return findings
+
+
+def solve_block_transposition(
+    text: str,
+    matcher: FlagMatcher,
+    source: str = "inline",
+) -> list[Finding]:
+    """Try all k! permutations of fixed-size character blocks (k=2, 3, 4)."""
+    if not (9 <= len(text) <= 4096) or "-----BEGIN " in text:
+        return []
+    stripped = text.rstrip("\r\n")
+    best: tuple[float, int, tuple[int, ...], str, list[str]] | None = None
+    for bsize in (3, 4, 2):
+        if len(stripped) < bsize * 2:
+            continue
+        rem = len(stripped) % bsize
+        body = stripped[: len(stripped) - rem]
+        tail = stripped[len(stripped) - rem :] if rem else ""
+        for perm in itertools.permutations(range(bsize)):
+            if perm == tuple(range(bsize)):
+                continue
+            chunks = [
+                "".join(body[i + p] for p in perm)
+                for i in range(0, len(body), bsize)
+            ]
+            cand = "".join(chunks) + tail
+            flags = [
+                fl for fl in matcher.find_flags(cand)
+                if matcher.prefix or fl.split("{", 1)[0].lower() in KNOWN_CTF_PREFIXES
+            ]
+            sc = _english_score(cand) + (20.0 if flags else 0.0)
+            if flags or sc >= 1.35:
+                if best is None or sc > best[0]:
+                    best = (sc, bsize, perm, cand, flags)
+    if best is None:
+        return []
+    _, bsize, perm, cand, flags = best
+    return [
+        Finding(
+            plugin="crypto",
+            title=f"Block transposition (k={bsize}, perm={perm}) decoded",
+            detail=f"[{source}] {cand[:180]!r}",
+            confidence="high" if flags else "medium",
+            flag_candidate=flags[0] if flags else None,
+        )
+    ]
+
+
+def solve_paired_leak_files(
+    text_blobs: list[tuple[str, str]],
+    prompt: str | None,
+    matcher: FlagMatcher,
+) -> list[Finding]:
+    """Correlate equal-line-count leak files (e.g., usernames.txt + passwords.txt) via target in prompt."""
+    if not prompt or len(text_blobs) < 2:
+        return []
+    file_lines = [
+        (src, [ln.strip() for ln in blob.splitlines()])
+        for src, blob in text_blobs
+        if src != "inline text" and "\n" in blob
+    ]
+    if len(file_lines) < 2:
+        return []
+
+    prompt_tokens = {
+        tok for tok in re.findall(r"[A-Za-z0-9_.-]{4,32}", prompt)
+        if tok.lower() not in {"password", "usernames", "passwords", "download", "leak", "user", "corresponds", "first", "second"}
+    }
+    findings: list[Finding] = []
+    for i in range(len(file_lines)):
+        src_a, lines_a = file_lines[i]
+        if len(lines_a) < 5:
+            continue
+        for j in range(len(file_lines)):
+            if i == j:
+                continue
+            src_b, lines_b = file_lines[j]
+            if len(lines_a) != len(lines_b):
+                continue
+            for idx, val_a in enumerate(lines_a):
+                if val_a in prompt_tokens:
+                    secret_b = lines_b[idx]
+                    decoded_hits = decode_pipeline(secret_b, matcher, max_depth=3, include_classical=True)
+                    flags = matcher.find_flags(secret_b)
+                    best_flag = next(
+                        (h.flags[0] for h in decoded_hits if h.flags),
+                        flags[0] if flags else None,
+                    )
+                    findings.append(
+                        Finding(
+                            plugin="crypto",
+                            title=f"Paired leak correlation ({src_a}[{idx}]={val_a} -> {src_b})",
+                            detail=f"Extracted {secret_b!r}" + (
+                                f" -> {decoded_hits[0].value!r}" if decoded_hits else ""
+                            ),
+                            confidence="high" if best_flag else "medium",
+                            flag_candidate=best_flag,
+                            data={"line_index": idx, "raw": secret_b},
+                        )
+                    )
+                    if best_flag:
+                        return findings
+    return findings
+
+
+def solve_wav_morse(
+    wav_path: Path,
+    matcher: FlagMatcher,
+    req_prefix: str | None = None,
+) -> list[Finding]:
+    """Demodulate tone-keyed Morse code directly from a PCM WAV audio file using stdlib wave/array."""
+    import array
+
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            n_ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            n_frames = wf.getnframes()
+            if sw != 2 or sr < 4000 or n_frames <= 0 or n_frames > 10_000_000:
+                return []
+            raw = wf.readframes(n_frames)
+    except (wave.Error, OSError, EOFError):
+        return []
+
+    samples = array.array("h")
+    samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
+    if n_ch > 1:
+        samples = samples[::n_ch]
+
+    win = max(1, sr // 100)
+    rms: list[float] = []
+    for i in range(0, len(samples) - win + 1, win):
+        blk = samples[i : i + win]
+        rms.append(math.sqrt(sum(v * v for v in blk) / win))
+    if len(rms) < 20:
+        return []
+
+    hi = sorted(rms)[int(0.92 * len(rms))]
+    lo = sorted(rms)[int(0.20 * len(rms))]
+    if hi <= lo * 2.0 + 10.0:
+        return []
+    thresh = lo + 0.40 * (hi - lo)
+
+    runs: list[tuple[bool, int]] = []
+    cur_on = rms[0] > thresh
+    cur_len = 1
+    for r in rms[1:]:
+        is_on = r > thresh
+        if is_on == cur_on:
+            cur_len += 1
+        else:
+            runs.append((cur_on, cur_len))
+            cur_on = is_on
+            cur_len = 1
+    runs.append((cur_on, cur_len))
+
+    on_durs = sorted(ln for is_on, ln in runs if is_on and ln >= 2)
+    if len(on_durs) < 8:
+        return []
+    unit_on = on_durs[0]
+    best_split = unit_on * 2.0
+    max_gap = 0
+    for a, b in zip(on_durs, on_durs[1:]):
+        if b - a > max_gap and a >= unit_on and b <= on_durs[-1]:
+            max_gap = b - a
+            best_split = (a + b) / 2.0
+    dit_est = sum(d for d in on_durs if d <= best_split) / max(1, sum(1 for d in on_durs if d <= best_split))
+
+    while runs and not runs[0][0]:
+        runs.pop(0)
+    while runs and not runs[-1][0]:
+        runs.pop()
+
+    morse_parts: list[str] = []
+    for is_on, ln in runs:
+        if ln < 2:
+            continue
+        if is_on:
+            morse_parts.append("." if ln <= best_split else "-")
+        else:
+            if ln >= dit_est * 4.8:
+                morse_parts.append(" / ")
+            elif ln >= dit_est * 2.0:
+                morse_parts.append(" ")
+
+    morse_str = "".join(morse_parts).strip()
+    decoded = _try_morse(morse_str)
+    if not decoded or len(decoded) < 3:
+        return []
+
+    joined = "_".join(decoded.split())
+    pfx = req_prefix or matcher.prefix or "academy"
+    wrapped = f"{pfx}{{{joined}}}"
+    flags = matcher.find_flags(wrapped) or matcher.find_flags(decoded)
+    return [
+        Finding(
+            plugin="crypto",
+            title="WAV audio Morse code demodulated",
+            detail=f"[{wav_path.name}] {decoded} (morse={morse_str[:90]})",
+            confidence="high" if flags else "medium",
+            flag_candidate=flags[0] if flags else None,
+            artifact_path=str(wav_path),
+            data={"decoded_words": decoded, "morse": morse_str},
+        )
+    ]
 
 
 class CryptoPlugin(BasePlugin):
@@ -1616,21 +2230,57 @@ class CryptoPlugin(BasePlugin):
 
     def applies_to(self, ctx: ChallengeContext) -> bool:
         return bool(ctx.text) or any(
-            a.size <= 512 * 1024 for a in ctx.artifacts
+            a.size <= 512 * 1024
+            or "WAV" in a.magic_type
+            or a.path.suffix.lower() in {".wav", ".txt", ".ppm", ".png", ".jpg", ".jpeg", ".bmp"}
+            for a in ctx.artifacts
         )
 
     def run(self, ctx: ChallengeContext) -> PluginResult:
+        req_prefix = ctx.flag_prefix or detect_prompt_flag_prefix(ctx.text)
         matcher = FlagMatcher(ctx.flag_pattern, ctx.flag_prefix)
         findings: list[Finding] = []
         notes: list[str] = []
 
         text_blobs: list[tuple[str, str]] = []
         binary_blobs: list[tuple[str, bytes]] = []
+        large_text_corpora: list[tuple[str, str]] = []
+        large_text_paths: list[Path] = []
+        ppm_paths: list[Path] = []
+        image_paths: list[Path] = []
         if ctx.text:
             text_blobs.append(("inline text", ctx.text))
 
+        # Batch check for AES CPA power-trace datasets (many .txt files)
+        cpa_handled_names: set[str] = set()
+        txt_arts = [a for a in ctx.artifacts if a.path.suffix.lower() == ".txt" and a.size <= 256 * 1024]
+        if len(txt_arts) >= 12:
+            try:
+                sample_head = txt_arts[0].path.read_text(encoding="utf-8", errors="ignore")[:600]
+            except OSError:
+                sample_head = ""
+            if "Power trace:" in sample_head:
+                findings.extend(solve_aes_cpa_traces([a.path for a in txt_arts], matcher, req_prefix=req_prefix))
+                cpa_handled_names = {a.path.name for a in txt_arts}
+
         for artifact in ctx.artifacts:
+            if artifact.path.name in cpa_handled_names:
+                continue
+            sfx = artifact.path.suffix.lower()
+            if "WAV" in artifact.magic_type or sfx == ".wav":
+                findings.extend(solve_wav_morse(artifact.path, matcher, req_prefix=req_prefix))
+                continue
+            if sfx == ".ppm":
+                ppm_paths.append(artifact.path)
+                continue
+            if sfx in {".png", ".jpg", ".jpeg", ".bmp"} and artifact.size <= 8 * 1024 * 1024:
+                image_paths.append(artifact.path)
             if artifact.size > 512 * 1024:
+                if "text" in artifact.magic_type.lower() or sfx in {".txt", ".out", ".json"}:
+                    large_text_paths.append(artifact.path)
+                    if artifact.size <= 10 * 1024 * 1024:
+                        with artifact.path.open("r", encoding="utf-8", errors="ignore") as fh:
+                            large_text_corpora.append((artifact.path.name, fh.read(1_000_000)))
                 notes.append(f"Skipped {artifact.path.name} (>512 KB)")
                 continue
             raw = artifact.path.read_bytes()
@@ -1647,7 +2297,7 @@ class CryptoPlugin(BasePlugin):
                     except ValueError:
                         pass
             if "text" in artifact.magic_type.lower() or (
-                not any(k in artifact.magic_type for k in ("JPEG", "PNG", "GIF", "Bitmap", "PDF", "ZIP", "ELF", "PE/"))
+                not any(k in artifact.magic_type for k in ("JPEG", "PNG", "GIF", "Bitmap", "PDF", "ZIP", "ELF", "PE/", "WAV"))
                 and _printable_ratio(raw_lat) >= 0.85
             ):
                 text_blobs.append((artifact.path.name, raw.decode("utf-8", errors="ignore")))
@@ -1664,13 +2314,27 @@ class CryptoPlugin(BasePlugin):
                     f.artifact_path = str(artifact.path)
                 findings.extend(xor_hits)
 
+        extra_sub_corpus: str | None = None
+        if large_text_corpora:
+            extra_sub_corpus = large_text_corpora[0][1]
+        elif len(text_blobs) >= 2:
+            _, largest_txt = max(
+                ((s, b) for s, b in text_blobs if s != "inline text" and not s.endswith((".py", ".sage"))),
+                key=lambda item: len(item[1]),
+                default=("", ""),
+            )
+            if len(largest_txt) >= 400:
+                extra_sub_corpus = largest_txt
+
         for source, blob in text_blobs:
-            # 1. Whole-blob & line-by-line encoding pipeline
-            candidates = [blob.strip()]
-            for line in blob.splitlines():
-                stripped = line.strip()
-                if 6 <= len(stripped) <= 4096 and stripped not in candidates:
-                    candidates.append(stripped)
+            if source == "inline text":
+                candidates = _extract_inline_cipher_candidates(blob)
+            else:
+                candidates = [blob.strip()]
+                for line in blob.splitlines():
+                    stripped = line.strip()
+                    if 6 <= len(stripped) <= 4096 and stripped not in candidates:
+                        candidates.append(stripped)
 
             is_code_file = source.lower().endswith(
                 (".php", ".html", ".htm", ".js", ".ts", ".jsx", ".tsx", ".css", ".sql", ".tpl", ".c", ".cpp", ".java", ".py", ".sage", ".md")
@@ -1678,16 +2342,26 @@ class CryptoPlugin(BasePlugin):
             if "-----BEGIN " not in blob:
                 for cand in candidates[:40]:
                     for hit in decode_pipeline(cand, matcher, include_classical=not is_code_file):
+                        flag_cand = hit.flags[0] if hit.flags else None
+                        if not flag_cand and req_prefix and any("railfence" in s for s in hit.chain):
+                            m_phr = re.search(r"flag\s+is\s*:\s*([A-Za-z0-9_]{4,64})", hit.value, re.IGNORECASE)
+                            if m_phr:
+                                wrapped_rf = f"{req_prefix}{{{m_phr.group(1)}}}"
+                                fl_rf = matcher.find_flags(wrapped_rf)
+                                if fl_rf:
+                                    flag_cand = fl_rf[0]
                         findings.append(
                             Finding(
                                 plugin=self.name,
                                 title=f"Decoded via {' -> '.join(hit.chain)}",
                                 detail=f"[{source}] {hit.value[:200]}",
-                                confidence="high" if hit.flags else "medium",
-                                flag_candidate=hit.flags[0] if hit.flags else None,
+                                confidence="high" if flag_cand else "medium",
+                                flag_candidate=flag_cand,
                                 data={"chain": hit.chain},
                             )
                         )
+                if source != "inline text" and not is_code_file:
+                    findings.extend(solve_block_transposition(blob, matcher, source=source))
 
             # 2. Hex-encoded XOR check on short hex lines or `enc = <hex>` assignments
             for line in candidates[:20]:
@@ -1743,12 +2417,22 @@ class CryptoPlugin(BasePlugin):
                     break
 
             # 3. Vigenere, Substitution, LFSR/Symmetric/Z3, RSA/Rabin, LCG, ECDSA, MT19937, AES-GCM, ECC, ECB, Hash & Source audits
-            if not source.endswith((".py", ".sage")) and "-----BEGIN " not in blob:
+            if source != "inline text" and not source.endswith((".py", ".sage")) and "-----BEGIN " not in blob:
                 findings.extend(solve_vigenere(blob, matcher))
-                findings.extend(solve_substitution_cipher(blob, matcher, source=source))
-            findings.extend(solve_rsa_text(blob, matcher, allow_network=ctx.allow_network, flag_prefix=ctx.flag_prefix))
+                findings.extend(
+                    solve_substitution_cipher(
+                        blob,
+                        matcher,
+                        source=source,
+                        extra_corpus=extra_sub_corpus,
+                        flag_prefix=req_prefix,
+                    )
+                )
+            if "-----BEGIN " in blob:
+                findings.extend(extract_csr_and_cert_flags(blob, matcher, source=source))
+            findings.extend(solve_rsa_text(blob, matcher, allow_network=ctx.allow_network, flag_prefix=req_prefix))
             findings.extend(solve_diffie_hellman_text(blob, matcher, source=source))
-            findings.extend(solve_utf16_and_mod_ciphers(blob, matcher, flag_prefix=ctx.flag_prefix, source=source))
+            findings.extend(solve_utf16_and_mod_ciphers(blob, matcher, flag_prefix=req_prefix, source=source))
             findings.extend(solve_symmetric_cipher_params(blob, matcher, extra_blobs=binary_blobs, source=source))
             findings.extend(solve_python_cipher_z3(blob, blob, matcher, source=source))
             findings.extend(solve_lcg_text(blob))
@@ -1760,6 +2444,9 @@ class CryptoPlugin(BasePlugin):
             findings.extend(identify_hashes(blob, source))
             findings.extend(audit_aes_mistakes(blob, source))
             findings.extend(audit_crypto_source(blob, source))
+
+        findings.extend(solve_vigenere_with_prompt_key(text_blobs, ctx.text, matcher, req_prefix=req_prefix))
+        findings.extend(solve_paired_leak_files(text_blobs, ctx.text, matcher))
 
         # 3b. Cross-binary many-time-pad / reused keystream XOR check
         for idx_a in range(len(binary_blobs)):
@@ -1783,17 +2470,26 @@ class CryptoPlugin(BasePlugin):
                     )
 
         # 3c. Cross-file RSA private-key decryption across binary ciphertexts & image-embedded keys
-        findings.extend(solve_rsa_private_key_decrypt(text_blobs, binary_blobs, matcher))
+        findings.extend(solve_rsa_private_key_decrypt(text_blobs, binary_blobs, matcher, allow_network=ctx.allow_network))
 
-        # 4. Cross-file correlated parameter solving (e.g., e in chal.py + n,c in output.txt)
-        if len(text_blobs) >= 2:
-            combined_blob = "\n".join(b for _, b in text_blobs)
+        # 4. Cross-file / prompt-plus-file correlated parameter solving (e.g., chal.py + output.txt or chal.py + prompt ciphertext)
+        ordered_blobs = [b for s, b in text_blobs if s != "inline text"] + [b for s, b in text_blobs if s == "inline text"]
+        if len(ordered_blobs) >= 2:
+            combined_blob = "\n".join(ordered_blobs)
             if len(combined_blob) <= 1_048_576:
                 seen_details = {(f.title, f.detail) for f in findings}
                 for fn in (
-                    lambda t: solve_rsa_text(t, matcher, allow_network=ctx.allow_network, flag_prefix=ctx.flag_prefix),
+                    lambda t: solve_rsa_text(t, matcher, allow_network=ctx.allow_network, flag_prefix=req_prefix),
                     lambda t: solve_diffie_hellman_text(t, matcher, source="combined"),
                     lambda t: solve_symmetric_cipher_params(t, matcher, extra_blobs=binary_blobs, source="combined"),
+                    lambda t: solve_timestamped_aes(t, matcher, source="combined"),
+                    lambda t: solve_nibble_base16_ciphers(t, matcher, flag_prefix=req_prefix, source="combined"),
+                    lambda t: solve_custom_python_ciphers(t, matcher, flag_prefix=req_prefix, source="combined"),
+                    lambda t: solve_ntru_small_lattice(t, matcher, source="combined"),
+                    lambda t: solve_linear_aes_zero_sbox(t, matcher, source="combined"),
+                    lambda t: solve_lfsr_python_and_config(t, matcher, source="combined"),
+                    lambda t: solve_xtraordinary_xor(t, matcher, source="combined"),
+                    lambda t: solve_linear_recurrence_matrix(t, matcher, source="combined"),
                     lambda t: solve_python_cipher_z3(t, t, matcher, source="combined"),
                     solve_lcg_text,
                     solve_ecdsa_nonce_reuse,
@@ -1804,6 +2500,34 @@ class CryptoPlugin(BasePlugin):
                         if (cf.title, cf.detail) not in seen_details:
                             seen_details.add((cf.title, cf.detail))
                             findings.append(cf)
+        elif text_blobs:
+            single_src, single_blob = text_blobs[0]
+            if len(single_blob) <= 262_144:
+                seen_details = {(f.title, f.detail) for f in findings}
+                for fn in (
+                    lambda t: solve_timestamped_aes(t, matcher, source=single_src),
+                    lambda t: solve_nibble_base16_ciphers(t, matcher, flag_prefix=req_prefix, source=single_src),
+                    lambda t: solve_custom_python_ciphers(t, matcher, flag_prefix=req_prefix, source=single_src),
+                    lambda t: solve_ntru_small_lattice(t, matcher, source=single_src),
+                    lambda t: solve_linear_aes_zero_sbox(t, matcher, source=single_src),
+                    lambda t: solve_lfsr_python_and_config(t, matcher, source=single_src),
+                    lambda t: solve_xtraordinary_xor(t, matcher, source=single_src),
+                    lambda t: solve_linear_recurrence_matrix(t, matcher, source=single_src),
+                ):
+                    for cf in fn(single_blob):
+                        if (cf.title, cf.detail) not in seen_details:
+                            seen_details.add((cf.title, cf.detail))
+                            findings.append(cf)
+
+        # 5. Specialized large-file, visual-crypto PPM, and pixel-averaged image solvers
+        all_source_text = "\n".join(b for _, b in text_blobs)
+        if not any(f.flag_candidate for f in findings):
+            for ltp in large_text_paths:
+                findings.extend(solve_kronecker_lagrange_interpolation(ltp, all_source_text, matcher))
+            for ppm_p in ppm_paths:
+                findings.extend(solve_aes_abc_ppm(ppm_p, all_source_text, matcher))
+        if image_paths and not any(f.flag_candidate for f in findings):
+            findings.extend(solve_pixelated_images(image_paths, matcher))
 
         return PluginResult(
             plugin_name=self.name,
