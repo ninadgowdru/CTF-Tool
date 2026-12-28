@@ -7,7 +7,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-2EA44F)](#design-principles)
 [![Plugins](https://img.shields.io/badge/Plugins-7%20Built--in%20%2B%20Custom-F97316)](#plugin-capabilities)
-[![Tests](https://img.shields.io/badge/Tests-77%20Passing-2EA44F)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-79%20Passing-2EA44F)](#development--testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-EAB308)](LICENSE)
 
 [Quick Start](#quick-start) • [Architecture](#architecture) • [Plugins](#plugin-capabilities) • [CLI Reference](#cli-reference) • [Benchmark](#nyu_ctf_bench-evaluation) • [Extending](#extending-with-custom-plugins)
@@ -146,7 +146,7 @@ Every `analyze` invocation executes an iterative solving pipeline orchestrated b
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`NYU_CTF_Bench` (`development`)** | `--split development` | 57 | **51 (89.5%)** | **56 (98.2%)** | `7/57 (12.3%)` exact flags recovered |
 | **`sajjadium/ctf-archives` (`ImaginaryCTF 2024`)** | `--split directory` | 53 | **43 (81.1%)** | **53 (100.0%)** | Full category coverage incl. Sage/MP3/PE.xz |
-| **`sajjadium/ctf-archives` (`picoCTF`)** | `--split directory` | 37 | **30 (81.1%)** | **36 (97.3%)** | Auto-solves `miniRSA`, `VaultDoor*`, `caesar`, `13` |
+| **`sajjadium/ctf-archives` (`picoCTF`)** | `--split directory` | 37 | **30 (81.1%)** | **36 (97.3%)** | Solves `VaultDoor*` (8/8), `miniRSA`, `john_pollard`, `caesar`, `droids`, plus modern `stepic`/UTF-16/mod-37/41 |
 | **`cryptohack/ctf_archive`** | Offline scan | 75 | **73 (97.3% Crypto/Auth)** | **72 (96.0%)** | Covers `.sage` ECC, LLL/Lattice, GM, AES modes |
 
 ---
@@ -254,7 +254,7 @@ Evaluated offline (`allow_network=False`, zero `test`-split leakage, without rea
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`NYU_CTF_Bench` (`development`)** | `--split development` | 57 | **51 (89.5%)** | **56 (98.2%)** | `7/57 (12.3%)` exact flags recovered |
 | **`sajjadium/ctf-archives` (`ImaginaryCTF 2024`)** | `--split directory` | 53 | **43 (81.1%)** | **53 (100.0%)** | Full category coverage incl. Sage/MP3/PE.xz |
-| **`sajjadium/ctf-archives` (`picoCTF`)** | `--split directory` | 37 | **30 (81.1%)** | **36 (97.3%)** | Auto-solves `miniRSA`, `VaultDoor*`, `caesar`, `13` |
+| **`sajjadium/ctf-archives` (`picoCTF`)** | `--split directory` | 37 | **30 (81.1%)** | **36 (97.3%)** | Solves `VaultDoor*` (8/8), `miniRSA`, `john_pollard`, `caesar`, `droids`, plus modern `stepic`/UTF-16/mod-37/41 |
 | **`cryptohack/ctf_archive`** | Offline scan | 75 | **73 (97.3% Crypto/Auth)** | **72 (96.0%)** | Covers `.sage` ECC, LLL/Lattice, GM, AES modes |
 | **`WolvSec/WolvCTF-2025-Challenges-Public`** | `--split directory` | 34 | **26 (76.5%, Top-3: 31/34)** | **34 (100.0%)** | Crypto `5/5`, OSINT `3/3`, Pwn `7/7`, Web `4/4` |
 | **`0x4m4/BloodCodeCTF`** | `--split directory` | 22 | **12 (54.5%, Top-3: 15/22)** | **22 (100.0%)** | Web `5/5`, Forensics `5/5`, PyJail + Dockerfile support |
@@ -333,7 +333,7 @@ CTF-Tool/
 │       ├── rev_solvers.py               # AST/AC-3 flag-checker solver, packed-int & Z3/Ghidra/angr
 │       ├── stego.py                     # Deep zsteg bit-planes, StegSolve PNG slicer & zero-width Unicode
 │       └── web.py                       # JWT, HTTP transcript audit, static SAST rules, passive GET
-└── tests/                               # 77 unit & end-to-end pytest tests
+└── tests/                               # 79 unit & end-to-end pytest tests
 ```
 
 ---
@@ -344,7 +344,7 @@ CTF-Tool/
 uv run --no-sync --with pytest pytest -v
 ```
 
-Latest verified test run: `77 passed in 40.83s`.
+Latest verified test run: `79 passed in 41.39s`.
 
 ---
 

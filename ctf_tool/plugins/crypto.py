@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import difflib
+import importlib.util
 import json
 import math
 import re
@@ -738,7 +740,18 @@ def parse_pem_rsa_pubkeys(text: str) -> list[tuple[int, int]]:
         re.DOTALL,
     )
     keys: list[tuple[int, int]] = []
+    has_crypto = importlib.util.find_spec("Crypto") is not None
     for m in pem_re.finditer(text):
+        if has_crypto:
+            try:
+                from Crypto.PublicKey import RSA
+
+                k_obj = RSA.import_key(m.group(0))
+                if getattr(k_obj, "n", None) and getattr(k_obj, "e", None):
+                    keys.append((int(k_obj.n), int(k_obj.e)))
+                    continue
+            except Exception:
+                pass
         b64 = re.sub(r"\s+", "", m.group(1))
         try:
             der = base64.b64decode(b64)
@@ -798,7 +811,12 @@ def _decrypt_pow2_composite(c: int, p: int, q: int, e: int) -> list[int]:
     return out
 
 
-def solve_rsa_text(text: str, matcher: FlagMatcher, allow_network: bool = False) -> list[Finding]:
+def solve_rsa_text(
+    text: str,
+    matcher: FlagMatcher,
+    allow_network: bool = False,
+    flag_prefix: str | None = None,
+) -> list[Finding]:
     """Attempt comprehensive RSA/Rabin attacks on parsed parameters and PEM keys."""
     vars_found: dict[str, list[int]] = {}
     for match in _RSA_VAR_RE.finditer(text):
@@ -830,22 +848,28 @@ def solve_rsa_text(text: str, matcher: FlagMatcher, allow_network: bool = False)
     if "c" not in vars_found:
         if "n" in vars_found:
             n_only = vars_found["n"][0]
-            if 16 <= n_only.bit_length() <= 80:
-                p_f = _pollard_rho(n_only)
-                if p_f and n_only % p_f == 0:
-                    q_f = n_only // p_f
-                    lo, hi = sorted((p_f, q_f))
-                    cand = matcher.find_flags(f"{lo},{hi}")
-                    findings.append(
-                        Finding(
-                            plugin="crypto",
-                            title="RSA modulus factored without ciphertext",
-                            detail=f"n={n_only} -> p={lo}, q={hi}",
-                            confidence="medium",
-                            flag_candidate=cand[0] if cand else None,
-                            data={"n": str(n_only), "p": str(lo), "q": str(hi)},
-                        )
+            p_f: int | None = None
+            if n_only > 2 and n_only % 2 == 0:
+                p_f = 2
+            elif 16 <= n_only.bit_length() <= 140:
+                sym = sympy_factor_int(n_only)
+                p_f = sym[0] if sym else _pollard_rho(n_only)
+            if p_f and n_only % p_f == 0:
+                q_f = n_only // p_f
+                lo, hi = sorted((p_f, q_f))
+                pair_str = f"{lo},{hi}"
+                wrapped = f"{flag_prefix}{{{pair_str}}}" if flag_prefix else pair_str
+                cand = matcher.find_flags(wrapped) or matcher.find_flags(pair_str)
+                findings.append(
+                    Finding(
+                        plugin="crypto",
+                        title="RSA modulus factored without ciphertext",
+                        detail=f"n={n_only} -> p={lo}, q={hi}",
+                        confidence="high" if cand else "medium",
+                        flag_candidate=cand[0] if cand else None,
+                        data={"n": str(n_only), "p": str(lo), "q": str(hi)},
                     )
+                )
         return findings
 
     es = vars_found.get("e", [])
@@ -930,7 +954,17 @@ def solve_rsa_text(text: str, matcher: FlagMatcher, allow_network: bool = False)
                 if record_plaintext(f"prime modulus Tonelli-Shanks (e={e})", cand_m):
                     return findings
 
-    # 4. Perfect square n = p^2
+    # 4. Perfect square n = p^2 or even modulus n = 2*q
+    if n > 2 and n % 2 == 0:
+        q_even = n // 2
+        phi_even = q_even - 1
+        if math.gcd(e, phi_even) == 1:
+            d_even = pow(e, -1, phi_even)
+            m_q = pow(c, d_even, q_even)
+            for cand_m in (m_q, m_q + q_even):
+                if cand_m < n and record_plaintext("even RSA modulus n=2*q", cand_m):
+                    return findings
+
     sq = math.isqrt(n)
     if sq * sq == n:
         phi = sq * (sq - 1)
@@ -1256,6 +1290,15 @@ def crib_xor_prefix(data: bytes, prefix: str | None, matcher: FlagMatcher) -> li
                 continue
             flags = matcher.find_flags(plain)
             if flags:
+                fl_hit = flags[0]
+                pfx, rest = fl_hit.split("{", 1)
+                inner_part = rest[:-1]
+                if (
+                    len(inner_part) < 6
+                    or inner_part.lower().startswith(pfx.lower()[:4])
+                    or (len(inner_part) <= 10 and difflib.SequenceMatcher(None, inner_part.lower(), pfx.lower()).ratio() > 0.55)
+                ):
+                    continue
                 seen_keys.add(full_key)
                 findings.append(
                     Finding(
@@ -1263,7 +1306,7 @@ def crib_xor_prefix(data: bytes, prefix: str | None, matcher: FlagMatcher) -> li
                         title=f"Known-prefix XOR crib match (key={full_key!r})",
                         detail=plain[:180],
                         confidence="high",
-                        flag_candidate=flags[0],
+                        flag_candidate=fl_hit,
                         data={"xor_key": full_key.hex()},
                     )
                 )
@@ -1492,6 +1535,75 @@ def audit_aes_mistakes(blob: str, source: str) -> list[Finding]:
     return findings
 
 
+def solve_utf16_and_mod_ciphers(
+    text: str,
+    matcher: FlagMatcher,
+    flag_prefix: str | None = None,
+    source: str = "inline",
+) -> list[Finding]:
+    """Decode UTF-16-BE packed codepoints (Transformation) and mod-37/mod-41 integer ciphers (basic-mod1/2)."""
+    findings: list[Finding] = []
+    # 1. Packed UTF-16 big-endian string (2 ASCII bytes packed into 1 Unicode BMP char)
+    stripped = text.strip()
+    if 3 <= len(stripped) <= 256 and any(ord(ch) > 255 for ch in stripped):
+        try:
+            packed = stripped.encode("utf-16-be")
+            if all(32 <= b <= 126 or b in (9, 10, 13) for b in packed):
+                asc = packed.decode("ascii")
+                fls = matcher.find_flags(asc)
+                if fls or (flag_prefix and asc.startswith(flag_prefix)):
+                    findings.append(
+                        Finding(
+                            plugin="crypto",
+                            title="UTF-16-BE packed ASCII decoded",
+                            detail=f"[{source}] {asc[:160]}",
+                            confidence="high",
+                            flag_candidate=fls[0] if fls else None,
+                        )
+                    )
+        except UnicodeEncodeError:
+            pass
+
+    # 2. Integer mod-37 (`A-Z0-9_`) and mod-41 modular inverse ciphers
+    tokens = re.findall(r"\b\d+\b", text)
+    if 6 <= len(tokens) <= 128 and re.fullmatch(r"[\d\s,;:\[\]()]+", text.strip()):
+        nums = [int(t) for t in tokens]
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+        pfx = flag_prefix or "picoCTF"
+        # mod 37
+        chars_m37 = [alphabet[n % 37] for n in nums]
+        cand37 = "".join(chars_m37)
+        if all(c.isalnum() or c == "_" for c in cand37):
+            wrapped37 = f"{pfx}{{{cand37}}}"
+            fls37 = matcher.find_flags(wrapped37)
+            findings.append(
+                Finding(
+                    plugin="crypto",
+                    title="Modular-37 alphabet mapping decoded",
+                    detail=f"[{source}] {cand37}",
+                    confidence="medium",
+                    flag_candidate=fls37[0] if fls37 else None,
+                )
+            )
+        # mod 41 modular inverse (maps 1..37 -> A.._)
+        if all(1 <= (n % 41) for n in nums):
+            invs = [pow(n % 41, -1, 41) for n in nums]
+            if all(1 <= v <= 37 for v in invs):
+                cand41 = "".join(alphabet[v - 1] for v in invs)
+                wrapped41 = f"{pfx}{{{cand41}}}"
+                fls41 = matcher.find_flags(wrapped41)
+                findings.append(
+                    Finding(
+                        plugin="crypto",
+                        title="Modular-41 multiplicative inverse alphabet decoded",
+                        detail=f"[{source}] {cand41}",
+                        confidence="high" if fls41 else "medium",
+                        flag_candidate=fls41[0] if fls41 else None,
+                    )
+                )
+    return findings
+
+
 class CryptoPlugin(BasePlugin):
     """Decodes layered encodings, Vigenere/XOR, LCG/ECDSA flaws, ECB blocks, and hardened RSA/Rabin."""
 
@@ -1617,7 +1729,8 @@ class CryptoPlugin(BasePlugin):
             if not source.endswith((".py", ".sage")) and "-----BEGIN " not in blob:
                 findings.extend(solve_vigenere(blob, matcher))
                 findings.extend(solve_substitution_cipher(blob, matcher, source=source))
-            findings.extend(solve_rsa_text(blob, matcher, allow_network=ctx.allow_network))
+            findings.extend(solve_rsa_text(blob, matcher, allow_network=ctx.allow_network, flag_prefix=ctx.flag_prefix))
+            findings.extend(solve_utf16_and_mod_ciphers(blob, matcher, flag_prefix=ctx.flag_prefix, source=source))
             findings.extend(solve_symmetric_cipher_params(blob, matcher, extra_blobs=binary_blobs, source=source))
             findings.extend(solve_python_cipher_z3(blob, blob, matcher, source=source))
             findings.extend(solve_lcg_text(blob))
@@ -1657,7 +1770,7 @@ class CryptoPlugin(BasePlugin):
             if len(combined_blob) <= 1_048_576:
                 seen_details = {(f.title, f.detail) for f in findings}
                 for fn in (
-                    lambda t: solve_rsa_text(t, matcher, allow_network=ctx.allow_network),
+                    lambda t: solve_rsa_text(t, matcher, allow_network=ctx.allow_network, flag_prefix=ctx.flag_prefix),
                     lambda t: solve_symmetric_cipher_params(t, matcher, extra_blobs=binary_blobs, source="combined"),
                     lambda t: solve_python_cipher_z3(t, t, matcher, source="combined"),
                     solve_lcg_text,

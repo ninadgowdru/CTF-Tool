@@ -62,6 +62,19 @@ def extract_packed_int_constants(
     )
     blobs = [m.group(1) for m in arr_re.finditer(text)] + [m.group(1) for m in py_list_re.finditer(text)]
 
+    # Also capture scalar indexed comparisons: `x[0] == 1096770097 && x[1] == 1952395366 ...`
+    scalar_matches = re.findall(
+        r"\b([A-Za-z_]\w*)\[(\d+)\]\s*(?:==|=)\s*(0x[0-9a-fA-F]+|-?\d+)[uUlL]*",
+        text,
+    )
+    if scalar_matches:
+        by_var: dict[str, dict[int, str]] = {}
+        for var, idx_s, val_s in scalar_matches:
+            by_var.setdefault(var, {})[int(idx_s)] = val_s
+        for var, imap in by_var.items():
+            if len(imap) >= 2 and sorted(imap) == list(range(len(imap))):
+                blobs.append(", ".join(imap[i] for i in range(len(imap))))
+
     seen: set[str] = set()
     for body in blobs:
         tokens = [t.strip() for t in body.split(",") if t.strip()]
@@ -599,7 +612,8 @@ def solve_binary_with_angr_auto(
 
     success_tokens = [b"Correct", b"correct", b"Success", b"Access granted", b"Good job", b"You win", b"Congrat", b"Valid", b"flag{", b"CTF{"]
     avoid_tokens = [b"Wrong", b"wrong", b"Incorrect", b"Nope", b"Try again", b"Invalid", b"Fail", b"Bad "]
-    if not (any(t in raw_bin for t in success_tokens) and any(t in raw_bin for t in avoid_tokens)):
+    has_flag_printer = any(s in raw_bin for s in (b"print_flag", b"decrypt_flag", b"get_key"))
+    if not ((any(t in raw_bin for t in success_tokens) and any(t in raw_bin for t in avoid_tokens)) or has_flag_printer):
         return []
     pfx = prefix or ""
 
@@ -610,6 +624,9 @@ def solve_binary_with_angr_auto(
         "logging.getLogger('pyvex').setLevel(logging.CRITICAL)\n"
         "import angr, claripy\n"
         f"p = angr.Project({str(binary_path)!r}, auto_load_libs=False)\n"
+        "for fn_name in ('alarm', 'sleep', 'usleep', 'ptrace'):\n"
+        "    if fn_name in p.loader.main_object.symbols_by_name:\n"
+        "        p.hook_symbol(fn_name, angr.SIM_PROCEDURES['stubs']['ReturnUnconstrained']())\n"
         f"pfx = {pfx!r}\n"
         "inp = claripy.BVS('stdin_flag', 40 * 8)\n"
         "arg1 = claripy.BVS('argv_flag', 40 * 8)\n"
@@ -622,7 +639,7 @@ def solve_binary_with_angr_auto(
         "    for idx, ch in enumerate(pfx + '{'):\n"
         "        st.solver.add(inp.get_byte(idx) == ord(ch))\n"
         "sm = p.factory.simulation_manager(st)\n"
-        f"succ = {success_tokens!r}\n"
+        f"succ = {success_tokens!r} + [b'picoCTF{{', b'flag{{', b'CTF{{']\n"
         f"fail = {avoid_tokens!r}\n"
         "def is_win(state):\n"
         "    out = state.posix.dumps(1)\n"
@@ -648,18 +665,294 @@ def solve_binary_with_angr_auto(
     except Exception:
         return []
     cand = str(data.get("stdin", "")).strip()
-    if not cand:
-        return []
-    direct = matcher.find_flags(cand)
-    wrapped = f"{prefix}{{{cand}}}" if prefix and not direct else cand
+    stdout_txt = str(data.get("stdout", "")).strip()
+    direct = matcher.find_flags(stdout_txt) or matcher.find_flags(cand)
+    wrapped = f"{prefix}{{{cand}}}" if (prefix and cand and not direct) else cand
     fls = direct or matcher.find_flags(wrapped)
+    if not cand and not fls:
+        return []
     return [
         Finding(
             plugin="rev",
             title="angr symbolic execution recovered winning input",
-            detail=f"{binary_path.name}: stdin=`{cand}`",
+            detail=f"{binary_path.name}: stdin=`{cand}` stdout=`{stdout_txt[:100]}`",
             confidence="high" if fls else "medium",
             flag_candidate=fls[0] if fls else None,
             artifact_path=str(binary_path),
         )
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Lightweight 32-bit x86 Objdump Assembly Simulator (.S/.asm puzzles)
+# ---------------------------------------------------------------------------
+
+def solve_asm_source(
+    asm_text: str,
+    prompt_text: str,
+    matcher: FlagMatcher,
+    source: str,
+    prefix: str | None = None,
+) -> list[Finding]:
+    """Parse and emulate objdump-style x86 assembly functions (`asm1(0x...)`) when call args exist."""
+    fn_match = re.search(r"^([A-Za-z_]\w*):", asm_text, re.M)
+    if not fn_match or "<+" not in asm_text:
+        return []
+    fn_name = fn_match.group(1)
+
+    insns: list[tuple[int, str, str]] = []
+    for ln in asm_text.splitlines():
+        m = re.match(r"^\s*<\+(\d+)>:\s+([a-z]+)\s*(.*)$", ln.strip(), re.I)
+        if m:
+            insns.append((int(m.group(1)), m.group(2).lower(), m.group(3).strip()))
+    if not insns:
+        return []
+
+    off_to_idx = {off: idx for idx, (off, _, _) in enumerate(insns)}
+    summary_find = Finding(
+        plugin="rev",
+        title="x86 assembly function parsed for emulation",
+        detail=f"{source}: `{fn_name}` ({len(insns)} instructions)",
+        confidence="info",
+        artifact_path=source,
+    )
+
+    call_m = re.search(rf"\b{re.escape(fn_name)}\s*\(([^)\r\n]{{1,120}})\)", prompt_text or "")
+    if not call_m:
+        return [summary_find]
+
+    raw_args = [a.strip() for a in call_m.group(1).split(",") if a.strip()]
+    mem: dict[int, int] = {}
+    regs = {"eax": 0, "ebx": 0, "ecx": 0, "edx": 0, "esi": 0, "edi": 0, "ebp": 0x1000, "esp": 0x1000}
+
+    # Push call arguments onto emulated 32-bit stack at [ebp+0x8..]
+    str_addr = 0x20000
+    parsed_args: list[int] = []
+    for a in raw_args:
+        if (a.startswith('"') and a.endswith('"')) or (a.startswith("'") and a.endswith("'")):
+            sbytes = a[1:-1].encode("latin-1") + b"\x00"
+            for bi, bv in enumerate(sbytes):
+                mem[str_addr + bi] = bv
+            parsed_args.append(str_addr)
+            str_addr += ((len(sbytes) + 15) // 16) * 16
+        else:
+            try:
+                parsed_args.append(int(a, 0) & 0xFFFFFFFF)
+            except ValueError:
+                return [summary_find]
+
+    for i, val in enumerate(parsed_args):
+        addr = regs["ebp"] + 8 + i * 4
+        for b in range(4):
+            mem[addr + b] = (val >> (8 * b)) & 0xFF
+
+    def _u32(v: int) -> int:
+        return v & 0xFFFFFFFF
+
+    def _s32(v: int) -> int:
+        v &= 0xFFFFFFFF
+        return v - 0x100000000 if v & 0x80000000 else v
+
+    def _read_mem(addr: int, size: int) -> int:
+        val = 0
+        for b in range(size):
+            val |= (mem.get(addr + b, 0) & 0xFF) << (8 * b)
+        return val
+
+    def _write_mem(addr: int, size: int, val: int) -> None:
+        for b in range(size):
+            mem[addr + b] = (val >> (8 * b)) & 0xFF
+
+    def _eval_ea(expr: str) -> int:
+        # Clean `[ebp+0x8]`, `[eax+edx*1]`, `[ecx-0x1]`
+        inner = expr.strip()[1:-1].replace(" ", "")
+        parts = re.findall(r"[+-]?[^+-]+", inner)
+        total = 0
+        for p in parts:
+            sign = -1 if p.startswith("-") else 1
+            tok = p.lstrip("+-")
+            if "*1" in tok:
+                tok = tok.replace("*1", "")
+            if tok in regs:
+                total += sign * _s32(regs[tok])
+            else:
+                total += sign * int(tok, 0)
+        return _u32(total)
+
+    def _get_op(op: str, hint_sz: int = 4) -> tuple[int, int]:
+        op = op.strip()
+        sz = hint_sz
+        if op.upper().startswith("DWORD PTR "):
+            sz, op = 4, op[10:].strip()
+        elif op.upper().startswith("WORD PTR "):
+            sz, op = 2, op[9:].strip()
+        elif op.upper().startswith("BYTE PTR "):
+            sz, op = 1, op[9:].strip()
+        if op.startswith("[") and op.endswith("]"):
+            return _read_mem(_eval_ea(op), sz), sz
+        low = op.lower()
+        if low in regs:
+            return regs[low], 4
+        if low in ("ax", "bx", "cx", "dx"):
+            return regs["e" + low] & 0xFFFF, 2
+        if low in ("al", "bl", "cl", "dl"):
+            return regs["e" + low[0] + "x"] & 0xFF, 1
+        if low in ("ah", "bh", "ch", "dh"):
+            return (regs["e" + low[0] + "x"] >> 8) & 0xFF, 1
+        return int(op, 0) & 0xFFFFFFFF, sz
+
+    def _set_op(op: str, val: int, hint_sz: int = 4) -> None:
+        op = op.strip()
+        sz = hint_sz
+        if op.upper().startswith("DWORD PTR "):
+            sz, op = 4, op[10:].strip()
+        elif op.upper().startswith("WORD PTR "):
+            sz, op = 2, op[9:].strip()
+        elif op.upper().startswith("BYTE PTR "):
+            sz, op = 1, op[9:].strip()
+        if op.startswith("[") and op.endswith("]"):
+            _write_mem(_eval_ea(op), sz, val)
+            return
+        low = op.lower()
+        if low in regs:
+            regs[low] = _u32(val)
+        elif low in ("ax", "bx", "cx", "dx"):
+            base = "e" + low
+            regs[base] = (regs[base] & 0xFFFF0000) | (val & 0xFFFF)
+        elif low in ("al", "bl", "cl", "dl"):
+            base = "e" + low[0] + "x"
+            regs[base] = (regs[base] & 0xFFFFFF00) | (val & 0xFF)
+        elif low in ("ah", "bh", "ch", "dh"):
+            base = "e" + low[0] + "x"
+            regs[base] = (regs[base] & 0xFFFF00FF) | ((val & 0xFF) << 8)
+
+    # First pass skipping prologue push ebp; mov ebp, esp since frame already initialized
+    ip = 0
+    if len(insns) >= 2 and insns[0][1] == "push" and insns[1][1] == "mov" and "ebp,esp" in insns[1][2].replace(" ", ""):
+        ip = 2
+
+    zf = False
+    sf = False
+    of = False
+    cf = False
+    steps = 0
+    target_re = re.compile(rf"<{re.escape(fn_name)}\+(\d+)>")
+
+    def _jump_idx(arg: str) -> int | None:
+        jm = target_re.search(arg)
+        if jm:
+            return off_to_idx.get(int(jm.group(1)))
+        return None
+
+    while 0 <= ip < len(insns) and steps < 50_000:
+        steps += 1
+        _, mnem, ops_raw = insns[ip]
+        ops = [p.strip() for p in ops_raw.split(",")] if ops_raw else []
+        ip += 1
+
+        if mnem in ("nop", "endbr32", "endbr64", "leave"):
+            continue
+        if mnem == "ret":
+            break
+        if mnem == "push":
+            v, _ = _get_op(ops[0], 4)
+            regs["esp"] = _u32(regs["esp"] - 4)
+            _write_mem(regs["esp"], 4, v)
+        elif mnem == "pop":
+            _set_op(ops[0], _read_mem(regs["esp"], 4), 4)
+            regs["esp"] = _u32(regs["esp"] + 4)
+        elif mnem == "mov":
+            dst_sz = 1 if ops[0].lower().startswith(("al", "ah", "bl", "bh", "cl", "ch", "dl", "dh", "byte")) else (2 if ops[0].lower().startswith(("ax", "bx", "cx", "dx", "word")) else 4)
+            v, _ = _get_op(ops[1], dst_sz)
+            _set_op(ops[0], v, dst_sz)
+        elif mnem in ("movzx", "movsx"):
+            v, src_sz = _get_op(ops[1], 1)
+            if mnem == "movsx":
+                bits = src_sz * 8
+                if v & (1 << (bits - 1)):
+                    v = v - (1 << bits)
+            _set_op(ops[0], v, 4)
+        elif mnem == "lea":
+            _set_op(ops[0], _eval_ea(ops[1]), 4)
+        elif mnem in ("add", "sub", "xor", "and", "or", "shl", "shr", "sar"):
+            a, sz = _get_op(ops[0], 4)
+            b, _ = _get_op(ops[1], sz)
+            if mnem == "add":
+                res = a + b
+            elif mnem == "sub":
+                res = a - b
+            elif mnem == "xor":
+                res = a ^ b
+            elif mnem == "and":
+                res = a & b
+            elif mnem == "or":
+                res = a | b
+            elif mnem == "shl":
+                res = a << (b & 31)
+            elif mnem == "shr":
+                res = a >> (b & 31)
+            else:
+                res = (_s32(a) >> (b & 31))
+            mask = (1 << (sz * 8)) - 1
+            res &= mask
+            zf = res == 0
+            sf = bool(res & (1 << (sz * 8 - 1)))
+            of = False
+            cf = False
+            _set_op(ops[0], res, sz)
+        elif mnem in ("cmp", "test"):
+            a, sz = _get_op(ops[0], 4)
+            b, _ = _get_op(ops[1], sz)
+            bits = sz * 8
+            mask = (1 << bits) - 1
+            sign_bit = 1 << (bits - 1)
+            if mnem == "cmp":
+                diff = (a - b) & mask
+                zf = diff == 0
+                sf = bool(diff & sign_bit)
+                of = bool(((a ^ b) & (a ^ diff)) & sign_bit)
+                cf = (a & mask) < (b & mask)
+            else:
+                tval = (a & b) & mask
+                zf = tval == 0
+                sf = bool(tval & sign_bit)
+                of = False
+                cf = False
+        elif mnem.startswith("j"):
+            cond = (
+                (mnem == "jmp")
+                or (mnem in ("je", "jz") and zf)
+                or (mnem in ("jne", "jnz") and not zf)
+                or (mnem == "jg" and not zf and (sf == of))
+                or (mnem == "jge" and (sf == of))
+                or (mnem == "jl" and (sf != of))
+                or (mnem == "jle" and (zf or (sf != of)))
+                or (mnem == "ja" and not cf and not zf)
+                or (mnem == "jae" and not cf)
+                or (mnem == "jb" and cf)
+                or (mnem == "jbe" and (cf or zf))
+            )
+            if cond:
+                ni = _jump_idx(ops[0])
+                if ni is not None:
+                    ip = ni
+        else:
+            return [summary_find]
+
+    if steps >= 50_000:
+        return [summary_find]
+    ans_hex = hex(regs["eax"])
+    pfx = prefix or "picoCTF"
+    flag_val = f"{pfx}{{{ans_hex}}}"
+    fl_hits = matcher.find_flags(flag_val)
+    return [
+        summary_find,
+        Finding(
+            plugin="rev",
+            title=f"x86 assembly `{fn_name}({call_m.group(1)})` emulated cleanly",
+            detail=f"{source}: return eax={ans_hex} ({regs['eax']})",
+            confidence="high",
+            flag_candidate=fl_hits[0] if fl_hits else flag_val,
+            artifact_path=source,
+        ),
     ]

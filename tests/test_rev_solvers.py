@@ -88,3 +88,48 @@ def test_rev_backend_capabilities_probe() -> None:
             ep.write_bytes(ehdr + text_code + shstrtab + sh0 + sh_str + sh_txt)
             cs_hits = disassemble_and_recover_native(ep, FlagMatcher(prefix="CTF"), prefix="CTF")
             assert any(f.flag_candidate == "CTF{cap}" for f in cs_hits)
+
+
+def test_java_vault_classes_and_x86_asm_simulator() -> None:
+    from ctf_tool.core.flag import FlagMatcher
+    from ctf_tool.plugins.rev import inspect_java_checker
+    from ctf_tool.plugins.rev_solvers import extract_packed_int_constants, solve_asm_source
+
+    matcher = FlagMatcher(prefix="picoCTF")
+
+    # 1. Java loop-permutation checker
+    j_perm = (
+        'char[] buffer = new char[8]; int i;\n'
+        'for (i=0; i<4; i++) { buffer[i] = password.charAt(i); }\n'
+        'for (; i<8; i++) { buffer[i] = password.charAt(11-i); }\n'
+        'return s.equals("abcdhgfe");\n'
+    )
+    assert any(f.flag_candidate == "picoCTF{abcdefgh}" for f in inspect_java_checker(j_perm, matcher, "J.java", prefix="picoCTF"))
+
+    # 2. Java byte[] XOR checker + scalar packed integer checks
+    j_xor_bytes = ", ".join(hex(ord(c) ^ 0x10) for c in "xor_ok")
+    assert any(f.flag_candidate == "picoCTF{xor_ok}" for f in inspect_java_checker(f"byte[] b = {{ {j_xor_bytes} }}; (p[i] ^ 0x10)", matcher, "X.java", prefix="picoCTF"))
+
+    ints = [int.from_bytes(b"ABCD", "big"), int.from_bytes(b"EFGH", "big")]
+    assert any(f.flag_candidate == "picoCTF{ABCDEFGH}" for f in extract_packed_int_constants(f"x[0] == {ints[0]} && x[1] == {ints[1]}", matcher, "P.java", prefix="picoCTF"))
+
+    # 3. Java switchBits bit-transposition
+    swapped = [((c ^ 0) & ~((1 << 1) | (1 << 2))) | (((c >> 1) & 1) << 2) | (((c >> 2) & 1) << 1) for c in b"bit_ok"]
+    j_bits = "c = switchBits(c, 1, 2);\nchar[] exp = { " + ", ".join(hex(v) for v in swapped) + " };"
+    assert any(f.flag_candidate == "picoCTF{bit_ok}" for f in inspect_java_checker(j_bits, matcher, "B.java", prefix="picoCTF"))
+
+    # 4. x86 .S objdump assembly emulator (`asm_fn(0x10, 0x3)`)
+    asm_src = (
+        "asm_fn:\n"
+        "  <+0>: push ebp\n"
+        "  <+1>: mov ebp,esp\n"
+        "  <+3>: mov eax,DWORD PTR [ebp+0x8]\n"
+        "  <+6>: cmp eax,0x10\n"
+        "  <+9>: jne 0x50 <asm_fn+15>\n"
+        "  <+11>: add eax,DWORD PTR [ebp+0xc]\n"
+        "  <+14>: ret\n"
+        "  <+15>: sub eax,0x1\n"
+        "  <+18>: ret\n"
+    )
+    a_hits = solve_asm_source(asm_src, "What does asm_fn(0x10, 0x3) return?", matcher, "test.S", prefix="picoCTF")
+    assert any(f.flag_candidate == "picoCTF{0x13}" for f in a_hits)

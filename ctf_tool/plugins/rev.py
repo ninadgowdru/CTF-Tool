@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import dis
 import marshal
 import re
@@ -19,6 +20,7 @@ from ctf_tool.plugins.rev_solvers import (
     disassemble_and_recover_native,
     extract_packed_int_constants,
     run_ghidra_headless_optional,
+    solve_asm_source,
     solve_binary_with_angr_auto,
     solve_byte_constraints,
 )
@@ -81,6 +83,10 @@ def _is_plausible_xored_flag(flag: str, strict_prefix: bool) -> bool:
     pfx, rest = flag.split("{", 1)
     inner = rest[:-1]
     if strict_prefix and not _CLEAN_FLAG_PFX_RE.fullmatch(pfx):
+        return False
+    if len(inner) < 6 or inner.lower().startswith(pfx.lower()[:4]):
+        return False
+    if len(inner) <= 10 and difflib.SequenceMatcher(None, inner.lower(), pfx.lower()).ratio() > 0.55:
         return False
     if not _CLEAN_FLAG_BODY_RE.fullmatch(inner):
         return False
@@ -1222,14 +1228,36 @@ def _inspect_native_binary(
 
 
 def inspect_java_checker(text: str, matcher: FlagMatcher, source: str, prefix: str | None = None) -> list[Finding]:
-    """Extract static passwords from Java flag checkers (.equals, charAt(i)==ch, byte arrays)."""
+    """Extract static passwords from Java flag checkers (.equals, charAt, loop permutations, byte[] XOR, bit-swaps)."""
+    from ctf_tool.plugins.crypto import decode_pipeline
+
     findings: list[Finding] = []
     candidates: list[tuple[str, str]] = []
+    # Join multi-line Java string literal concatenation ("abc" + "def") & strip block comments for static regexes
+    joined = re.sub(r'"\s*\+\s*"', "", text)
+    no_comments = re.sub(r"/\*.*?\*/", "", joined, flags=re.DOTALL)
 
-    for eq_m in re.finditer(r"""\b(?:password|input|flag|key)\s*\.equals\(\s*"([^"\r\n]{4,128})"\s*\)""", text):
+    for eq_m in re.finditer(r"""\b(?:password|input|flag|key|s)\s*\.equals\(\s*"([^"\r\n]{4,256})"\s*\)""", no_comments):
         candidates.append(("Java .equals()", eq_m.group(1)))
 
-    char_hits = re.findall(r"""charAt\(\s*(\d+)\s*\)\s*==\s*'([^'\r\n])'""", text)
+    # String literals (e.g. Base64 + URL encoding inside expected = "...") -> decode_pipeline & direct URL/B64 chain
+    import base64 as _b64
+    import urllib.parse as _up
+
+    for str_m in re.finditer(r"""String\s+\w+\s*=\s*"([^"\r\n]{16,512})"\s*;""", no_comments):
+        lit = str_m.group(1)
+        for hit in decode_pipeline(lit, matcher, include_classical=False):
+            if hit.value and hit.value != lit and all(32 <= ord(c) <= 126 for c in hit.value):
+                candidates.append((f"Java string decode ({' -> '.join(hit.chain)})", hit.value))
+        try:
+            b_dec = _b64.b64decode(lit).decode("utf-8", errors="ignore")
+            u_dec = _up.unquote(b_dec)
+            if u_dec and u_dec != lit and all(32 <= ord(c) <= 126 for c in u_dec):
+                candidates.append(("Java Base64 + URL-decode literal", u_dec))
+        except Exception:
+            pass
+
+    char_hits = re.findall(r"""charAt\(\s*(\d+)\s*\)\s*==\s*'([^'\r\n])'""", no_comments)
     if len(char_hits) >= 6:
         idx_map = {int(idx): ch for idx, ch in char_hits}
         max_idx = max(idx_map)
@@ -1237,8 +1265,52 @@ def inspect_java_checker(text: str, matcher: FlagMatcher, source: str, prefix: s
             rebuilt = "".join(idx_map.get(i, "?") for i in range(max_idx + 1))
             candidates.append(("Java charAt() reconstruction", rebuilt))
 
-    byte_arr_re = re.compile(r"byte\s*\[\s*\]\s*\w+\s*=\s*(?:new\s+byte\s*\[\s*\]\s*)?\{([^}]{8,4096})\}", re.DOTALL)
-    for arr_m in byte_arr_re.finditer(text):
+    # Loop permutation inverter: `for (...) { buffer[dst] = password.charAt(src); } ... equals("target")`
+    perm_target_m = re.search(r"""\.equals\(\s*"([^"\r\n]{8,128})"\s*\)""", no_comments)
+    for_blocks = re.findall(
+        r"for\s*\(\s*([^;]*);\s*([^;]+);\s*([^)]+)\)\s*\{\s*buffer\[([^\]]+)\]\s*=\s*password\.charAt\(\s*([^)]+)\s*\)\s*;\s*\}",
+        no_comments,
+    )
+    if perm_target_m and for_blocks:
+        target_s = perm_target_m.group(1)
+        n_len = len(target_s)
+        py_lines = [f"n = {n_len}", "i = 0", "buf = [-1] * n"]
+        valid_perm = True
+        for init_s, cond_s, step_s, dst_e, src_e in for_blocks:
+            init_clean = re.sub(r"^\s*(?:int\s+)?", "", init_s).strip()
+            if init_clean:
+                py_lines.append(init_clean)
+            py_lines.append(f"while {cond_s.strip()}:")
+            py_lines.append(f"    buf[{dst_e.strip()}] = {src_e.strip()}")
+            st = step_s.strip().replace("++", "+=1").replace("--", "-=1")
+            if re.fullmatch(r"\+=1i|i\+=1|i\+\+", st):
+                st = "i += 1"
+            elif re.fullmatch(r"-=1i|i-=1|i--", st):
+                st = "i -= 1"
+            elif st.startswith("i+="):
+                st = "i += " + st[3:]
+            elif st.startswith("i-="):
+                st = "i -= " + st[3:]
+            py_lines.append(f"    {st}")
+        if valid_perm:
+            ns: dict[str, Any] = {}
+            try:
+                exec("\n".join(py_lines), {"__builtins__": {}}, ns)
+                buf_perm = ns.get("buf", [])
+                if len(buf_perm) == n_len and set(buf_perm) == set(range(n_len)):
+                    out_chars = ["?"] * n_len
+                    for dst_i, src_i in enumerate(buf_perm):
+                        out_chars[src_i] = target_s[dst_i]
+                    candidates.append(("Java loop-permutation inversion", "".join(out_chars)))
+            except Exception:
+                pass
+
+    # Numeric byte[] / char[] arrays (plaintext, single-byte XOR, or switchBits bit-transposition)
+    arr_re = re.compile(r"(?:byte|char)\s*\[\s*\]\s*\w+\s*=\s*(?:new\s+(?:byte|char)\s*\[\s*\]\s*)?\{([^}]{8,4096})\}", re.DOTALL)
+    xor_k_m = re.search(r"\^\s*(0x[0-9a-fA-F]+|\d+)\b", no_comments)
+    swaps = [(int(a), int(b)) for a, b in re.findall(r"switchBits\(\s*\w+\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", no_comments)]
+
+    for arr_m in arr_re.finditer(no_comments):
         tokens = [t.strip() for t in arr_m.group(1).split(",") if t.strip()]
         vals: list[int] = []
         ok = True
@@ -1254,7 +1326,26 @@ def inspect_java_checker(text: str, matcher: FlagMatcher, source: str, prefix: s
             else:
                 ok = False
                 break
-        if ok and len(vals) >= 6 and all(32 <= v <= 126 for v in vals):
+        if not ok or len(vals) < 6:
+            continue
+        if swaps:
+            unswapped = []
+            for v in vals:
+                c = v
+                for p1, p2 in reversed(swaps):
+                    b1 = (c >> p1) & 1
+                    b2 = (c >> p2) & 1
+                    if b1 != b2:
+                        c ^= (1 << p1) | (1 << p2)
+                unswapped.append(c)
+            if all(32 <= b <= 126 for b in unswapped):
+                candidates.append(("Java switchBits() bit-permutation inversion", bytes(unswapped).decode("ascii")))
+        if xor_k_m:
+            k_val = int(xor_k_m.group(1), 0) & 0xFF
+            xored = [v ^ k_val for v in vals]
+            if all(32 <= b <= 126 for b in xored):
+                candidates.append((f"Java byte[] XOR (0x{k_val:02x})", bytes(xored).decode("ascii")))
+        if all(32 <= v <= 126 for v in vals):
             candidates.append(("Java byte[] literal array", bytes(vals).decode("ascii")))
 
     pfx = prefix or "picoCTF"
@@ -1340,6 +1431,8 @@ class RevPlugin(BasePlugin):
                 findings.extend(solve_byte_constraints(txt, matcher, str(artifact.path), prefix=ctx.flag_prefix))
                 if sfx == ".java":
                     findings.extend(inspect_java_checker(txt, matcher, str(artifact.path), prefix=ctx.flag_prefix))
+                elif sfx in {".s", ".asm"}:
+                    findings.extend(solve_asm_source(txt, ctx.text or "", matcher, str(artifact.path), prefix=ctx.flag_prefix))
 
         return PluginResult(
             plugin_name=self.name,

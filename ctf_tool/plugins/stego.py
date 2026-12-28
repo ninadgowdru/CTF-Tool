@@ -128,6 +128,40 @@ def scan_image_stego_deep(raw: bytes, filename: str, matcher: FlagMatcher) -> di
                             seen_strings.add(s)
                             strings_hits.append({"plane": f"{label} b{bit_pos} {order_lbl}", "text": s[:140]})
 
+    # Python `stepic` RGB 3-pixel-per-byte LSB extractor (bit8 of every 3-pixel RGB group is stop bit)
+    if n_ch >= 3 and len(px_bytes) >= 27 * n_ch:
+        stepic_out = bytearray()
+        px_step = n_ch * 3
+        for pos in range(0, min(len(px_bytes) - px_step + 1, 24_576 * px_step), px_step):
+            # Gather 8 data bits across pixels 0..2 (R0,G0,B0, R1,G1,B1, R2,G2) and stop bit at B2
+            if n_ch == 3:
+                vals = px_bytes[pos : pos + 9]
+            else:
+                vals = bytes([
+                    px_bytes[pos], px_bytes[pos + 1], px_bytes[pos + 2],
+                    px_bytes[pos + 4], px_bytes[pos + 5], px_bytes[pos + 6],
+                    px_bytes[pos + 8], px_bytes[pos + 9], px_bytes[pos + 10],
+                ])
+            byte_val = 0
+            for bi in range(8):
+                byte_val = (byte_val << 1) | (vals[bi] & 1)
+            stepic_out.append(byte_val)
+            if vals[8] & 1:
+                break
+        if stepic_out:
+            for fl in matcher.find_flags_bytes(bytes(stepic_out)):
+                if fl not in seen_flags:
+                    seen_flags.add(fl)
+                    findings.append(
+                        Finding(
+                            plugin="forensics",
+                            title="Stepic 3-pixel RGB LSB payload decoded",
+                            detail=f"{filename}: `{fl}`",
+                            confidence="high",
+                            flag_candidate=fl,
+                        )
+                    )
+
     return {
         "supported": True,
         "image_info": orig_info,

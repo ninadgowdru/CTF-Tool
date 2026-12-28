@@ -308,3 +308,32 @@ def test_hardened_rsa_variants_pem_lcg_ecdsa_and_ecb() -> None:
     aes_src = "c = AES.new(k, AES.MODE_ECB)\nc2 = AES.new(k, AES.MODE_CBC, b'\\x00'*16)\n" + ("aa" * 32 + "\n") * 2
     aes_hits = audit_aes_mistakes(aes_src, "aes.py")
     assert len(aes_hits) == 3
+
+
+def test_even_rsa_cert_factors_utf16_and_mod_ciphers() -> None:
+    from ctf_tool.plugins.crypto import solve_rsa_text, solve_utf16_and_mod_ciphers
+
+    matcher = FlagMatcher(prefix="picoCTF")
+    # 1. Even RSA modulus (n = 2 * prime)
+    q_prime = (1 << 256) - 189
+    n_even = 2 * q_prime
+    e_val = 65537
+    msg = int.from_bytes(b"picoCTF{ev3n_rsa}", "big")
+    c_val = pow(msg, e_val, n_even)
+    hits_even = solve_rsa_text(f"n = {n_even}\ne = {e_val}\nc = {c_val}", matcher, flag_prefix="picoCTF")
+    assert any(f.flag_candidate == "picoCTF{ev3n_rsa}" for f in hits_even)
+
+    # 2. Factored modulus without ciphertext formatted with flag_prefix
+    hits_fac = solve_rsa_text("n = 4966306421059967\ne = 65537", matcher, flag_prefix="picoCTF")
+    assert any(f.flag_candidate == "picoCTF{67867967,73176001}" for f in hits_fac)
+
+    # 3. UTF-16-BE packed ASCII (Transformation pattern)
+    packed_chars = b"picoCTF{utf16}".decode("utf-16-be")
+    u_hits = solve_utf16_and_mod_ciphers(packed_chars, matcher, flag_prefix="picoCTF")
+    assert any(f.flag_candidate == "picoCTF{utf16}" for f in u_hits)
+
+    # 4. Mod-37 & Mod-41 multiplicative inverse alphabet decoding
+    # "MOD_OK" -> M=12, O=14, D=3, _=36, O=14, K=10; mod-41 inverses of (idx+1)
+    m41_vals = [pow(v + 1, -1, 41) for v in (12, 14, 3, 36, 14, 10)]
+    m41_hits = solve_utf16_and_mod_ciphers(" ".join(str(x) for x in m41_vals), matcher, flag_prefix="picoCTF")
+    assert any(f.flag_candidate == "picoCTF{MOD_OK}" for f in m41_hits)

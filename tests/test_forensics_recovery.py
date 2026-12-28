@@ -157,7 +157,7 @@ def test_tcp_stream_reassembly_pil_stego_and_ext_disk_scan(tmp_path: Path) -> No
         secret = b"CTF{pil_bitplane_stego_ok}\x00"
         bits = [(b >> (7 - i)) & 1 for b in secret for i in range(8)]
         img = Image.new("RGB", (64, 8), (120, 120, 120))
-        px = list(img.getdata())
+        px = list(img.get_flattened_data() if hasattr(img, "get_flattened_data") else img.getdata())
         for idx, bit in enumerate(bits):
             r, g, b = px[idx]
             px[idx] = ((r & ~1) | bit, g, b)
@@ -178,3 +178,30 @@ def test_tcp_stream_reassembly_pil_stego_and_ext_disk_scan(tmp_path: Path) -> No
     disk_path.write_bytes(bytes(disk))
     disk_hits = inspect_disk_stream_and_ext(disk_path, FlagMatcher(prefix="CTF"))
     assert any(f.flag_candidate == "CTF{ext_stream_gzip_ok}" for f in disk_hits)
+
+    # 4. Stepic 3-pixel-per-byte RGB LSB extraction
+    if importlib.util.find_spec("PIL") is not None:
+        import io as _io
+        from PIL import Image
+        from ctf_tool.plugins.stego import scan_image_stego_deep
+
+        msg = b"picoCTF{stepic_3px_ok}"
+        im = Image.new("RGB", (60, 12), (40, 80, 120))
+        pixels = list(im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata())
+        px_idx = 0
+        for ci, bval in enumerate(msg):
+            bits = [(bval >> (7 - bi)) & 1 for bi in range(8)]
+            stop_bit = 1 if ci == len(msg) - 1 else 0
+            group = bits + [stop_bit]
+            for gi in range(3):
+                r, g, b = pixels[px_idx + gi]
+                r = (r & ~1) | group[gi * 3]
+                g = (g & ~1) | group[gi * 3 + 1]
+                b = (b & ~1) | group[gi * 3 + 2]
+                pixels[px_idx + gi] = (r, g, b)
+            px_idx += 3
+        im.putdata(pixels)
+        buf = _io.BytesIO()
+        im.save(buf, format="PNG")
+        res = scan_image_stego_deep(buf.getvalue(), "stepic.png", FlagMatcher(prefix="picoCTF"))
+        assert any(f.flag_candidate == "picoCTF{stepic_3px_ok}" for f in res["findings"])
