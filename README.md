@@ -7,7 +7,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-2EA44F)](#design-principles)
 [![Plugins](https://img.shields.io/badge/Plugins-7%20Built--in%20%2B%20Custom-F97316)](#plugin-capabilities)
-[![Tests](https://img.shields.io/badge/Tests-79%20Passing-2EA44F)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-80%20Passing-2EA44F)](#development--testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-EAB308)](LICENSE)
 
 [Quick Start](#quick-start) • [Architecture](#architecture) • [Plugins](#plugin-capabilities) • [CLI Reference](#cli-reference) • [Benchmark](#nyu_ctf_bench-evaluation) • [Extending](#extending-with-custom-plugins)
@@ -333,7 +333,7 @@ CTF-Tool/
 │       ├── rev_solvers.py               # AST/AC-3 flag-checker solver, packed-int & Z3/Ghidra/angr
 │       ├── stego.py                     # Deep zsteg bit-planes, StegSolve PNG slicer & zero-width Unicode
 │       └── web.py                       # JWT, HTTP transcript audit, static SAST rules, passive GET
-└── tests/                               # 79 unit & end-to-end pytest tests
+└── tests/                               # 80 unit & end-to-end pytest tests
 ```
 
 ---
@@ -344,7 +344,7 @@ CTF-Tool/
 uv run --no-sync --with pytest pytest -v
 ```
 
-Latest verified test run: `79 passed in 41.39s`.
+Latest verified test run: `80 passed in 40.91s`.
 
 ---
 

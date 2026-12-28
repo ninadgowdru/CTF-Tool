@@ -25,6 +25,7 @@ from ctf_tool.plugins.crypto_math import (
     solve_lfsr_known_plaintext,
     solve_mt19937_text,
     solve_python_cipher_z3,
+    solve_rsa_private_key_decrypt,
     solve_substitution_cipher,
     solve_symmetric_cipher_params,
     sympy_factor_int,
@@ -1632,9 +1633,22 @@ class CryptoPlugin(BasePlugin):
                 notes.append(f"Skipped {artifact.path.name} (>512 KB)")
                 continue
             raw = artifact.path.read_bytes()
-            if "text" in artifact.magic_type.lower() or _printable_ratio(
-                raw.decode("latin-1")
-            ) >= 0.85:
+            raw_lat = raw.decode("latin-1")
+            if "-----BEGIN " in raw_lat and "text" not in artifact.magic_type.lower():
+                text_blobs.append((f"{artifact.path.name}:embedded_pem", raw_lat))
+            for hx_m in re.finditer(rb"[0-9a-fA-F]{64,65536}", raw):
+                hx_bytes = hx_m.group(0)
+                if len(hx_bytes) % 2 == 0:
+                    try:
+                        dec_s = bytes.fromhex(hx_bytes.decode("ascii")).decode("utf-8", errors="ignore")
+                        if "-----BEGIN " in dec_s or _printable_ratio(dec_s) >= 0.90:
+                            text_blobs.append((f"{artifact.path.name}:hex_metadata", dec_s))
+                    except ValueError:
+                        pass
+            if "text" in artifact.magic_type.lower() or (
+                not any(k in artifact.magic_type for k in ("JPEG", "PNG", "GIF", "Bitmap", "PDF", "ZIP", "ELF", "PE/"))
+                and _printable_ratio(raw_lat) >= 0.85
+            ):
                 text_blobs.append((artifact.path.name, raw.decode("utf-8", errors="ignore")))
             else:
                 binary_blobs.append((artifact.path.name, raw))
@@ -1660,18 +1674,19 @@ class CryptoPlugin(BasePlugin):
             is_code_file = source.lower().endswith(
                 (".php", ".html", ".htm", ".js", ".ts", ".jsx", ".tsx", ".css", ".sql", ".tpl", ".c", ".cpp", ".java", ".py", ".sage", ".md")
             )
-            for cand in candidates[:40]:
-                for hit in decode_pipeline(cand, matcher, include_classical=not is_code_file):
-                    findings.append(
-                        Finding(
-                            plugin=self.name,
-                            title=f"Decoded via {' -> '.join(hit.chain)}",
-                            detail=f"[{source}] {hit.value[:200]}",
-                            confidence="high" if hit.flags else "medium",
-                            flag_candidate=hit.flags[0] if hit.flags else None,
-                            data={"chain": hit.chain},
+            if "-----BEGIN " not in blob:
+                for cand in candidates[:40]:
+                    for hit in decode_pipeline(cand, matcher, include_classical=not is_code_file):
+                        findings.append(
+                            Finding(
+                                plugin=self.name,
+                                title=f"Decoded via {' -> '.join(hit.chain)}",
+                                detail=f"[{source}] {hit.value[:200]}",
+                                confidence="high" if hit.flags else "medium",
+                                flag_candidate=hit.flags[0] if hit.flags else None,
+                                data={"chain": hit.chain},
+                            )
                         )
-                    )
 
             # 2. Hex-encoded XOR check on short hex lines
             for line in candidates[:20]:
@@ -1763,6 +1778,9 @@ class CryptoPlugin(BasePlugin):
                             flag_candidate=flg,
                         )
                     )
+
+        # 3c. Cross-file RSA private-key decryption across binary ciphertexts & image-embedded keys
+        findings.extend(solve_rsa_private_key_decrypt(text_blobs, binary_blobs, matcher))
 
         # 4. Cross-file correlated parameter solving (e.g., e in chal.py + n,c in output.txt)
         if len(text_blobs) >= 2:

@@ -966,3 +966,105 @@ def run_sage_script_isolated(script_path: Path, timeout_s: float = 10.0) -> tupl
         check=False,
     )
     return proc.returncode == 0, proc.stdout[:65_536]
+
+
+# ---------------------------------------------------------------------------
+# 6. Cross-File RSA Private-Key PEM/DER Decryption (OAEP / PKCS1v1.5 / Raw)
+# ---------------------------------------------------------------------------
+
+_PEM_PRIV_RE = re.compile(
+    r"-----BEGIN (?:RSA )?PRIVATE KEY-----.*?-----END (?:RSA )?PRIVATE KEY-----",
+    re.DOTALL,
+)
+
+
+def solve_rsa_private_key_decrypt(
+    text_blobs: list[tuple[str, str]],
+    binary_blobs: list[tuple[str, bytes]],
+    matcher: FlagMatcher,
+) -> list[Finding]:
+    """Recover RSA private keys from PEM blocks (incl. hex/b64 metadata) and decrypt binary/text ciphertexts."""
+    if importlib.util.find_spec("Crypto") is None or not binary_blobs:
+        return []
+
+    from Crypto.Cipher import PKCS1_OAEP, PKCS1_v1_5
+    from Crypto.Hash import SHA256
+    from Crypto.PublicKey import RSA
+
+    keys: list[tuple[str, Any]] = []
+    seen_mods: set[int] = set()
+    for src_name, blob in text_blobs:
+        for m in _PEM_PRIV_RE.finditer(blob):
+            pem_txt = m.group(0).replace("\r\n", "\n")
+            try:
+                key_obj = RSA.import_key(pem_txt)
+                if getattr(key_obj, "d", None) and int(key_obj.n) not in seen_mods:
+                    seen_mods.add(int(key_obj.n))
+                    keys.append((src_name, key_obj))
+            except Exception:
+                continue
+
+    if not keys:
+        return []
+
+    findings: list[Finding] = []
+    for key_src, key_obj in keys:
+        key_bytes_len = max(1, (key_obj.n.bit_length() + 7) // 8)
+        for ct_name, ct_raw in binary_blobs:
+            if not (16 <= len(ct_raw) <= 4096):
+                continue
+            # Also handle hex/base64 wrapped ciphertext if raw len != key modulus len
+            ct_variants: list[tuple[str, bytes]] = [("raw", ct_raw)]
+            if len(ct_raw) != key_bytes_len:
+                stripped = ct_raw.strip()
+                if len(stripped) % 2 == 0 and re.fullmatch(rb"[0-9a-fA-F]+", stripped):
+                    try:
+                        ct_variants.append(("hex", bytes.fromhex(stripped.decode("ascii"))))
+                    except ValueError:
+                        pass
+
+            for ct_enc_lbl, ct in ct_variants:
+                if len(ct) > key_bytes_len + 16:
+                    continue
+                attempts: list[tuple[str, bytes]] = []
+                for scheme, fn in (
+                    ("RSA-OAEP-SHA1", lambda c_in, k=key_obj: PKCS1_OAEP.new(k).decrypt(c_in)),
+                    ("RSA-OAEP-SHA256", lambda c_in, k=key_obj: PKCS1_OAEP.new(k, hashAlgo=SHA256).decrypt(c_in)),
+                    ("RSA-PKCS1v1.5", lambda c_in, k=key_obj: PKCS1_v1_5.new(k).decrypt(c_in, b"")),
+                ):
+                    try:
+                        pt = fn(ct)
+                        if pt:
+                            attempts.append((scheme, pt))
+                    except (ValueError, TypeError):
+                        pass
+
+                # Raw textbook RSA modular exponentiation fallback
+                c_int = int.from_bytes(ct, "big")
+                if 1 < c_int < key_obj.n:
+                    m_int = pow(c_int, key_obj.d, key_obj.n)
+                    raw_m = m_int.to_bytes((m_int.bit_length() + 7) // 8, "big")
+                    attempts.append(("RSA-raw-modexp", raw_m))
+                    # Extract PKCS#1 v1.5 / unpadded tail after 0x00 separator if present
+                    if b"\x00" in raw_m:
+                        attempts.append(("RSA-padded-tail", raw_m.rsplit(b"\x00", 1)[-1]))
+
+                for scheme, pt in attempts:
+                    txt = pt.decode("utf-8", errors="ignore").strip("\x00\r\n ")
+                    if not txt:
+                        continue
+                    flags = matcher.find_flags(txt) or FlagMatcher().find_flags(txt)
+                    ratio = sum(1 for ch in txt if 32 <= ord(ch) <= 126) / len(txt)
+                    if flags or ratio >= 0.90:
+                        findings.append(
+                            Finding(
+                                plugin="crypto",
+                                title=f"RSA private key decryption succeeded ({scheme})",
+                                detail=f"key from [{key_src}] decrypted [{ct_name}] ({ct_enc_lbl}): {txt[:180]}",
+                                confidence="high",
+                                flag_candidate=flags[0] if flags else None,
+                                data={"scheme": scheme, "key_source": key_src, "ciphertext": ct_name},
+                            )
+                        )
+                        return findings
+    return findings

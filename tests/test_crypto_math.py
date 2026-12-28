@@ -153,3 +153,33 @@ def test_real_engines_sympy_aes_lfsr_coppersmith_and_z3() -> None:
         target_arr = [(ord(c) ^ 0x2A) + i for i, c in enumerate("CTF{z3_cipher_ok}")]
         z3_hits = solve_python_cipher_z3(src_z3, f"out = {target_arr}", FlagMatcher(prefix="CTF"))
         assert any(f.flag_candidate == "CTF{z3_cipher_ok}" for f in z3_hits)
+
+
+def test_cross_file_jpeg_hex_private_key_decrypts_binary_ciphertext(tmp_path: Path) -> None:
+    import importlib.util
+
+    if importlib.util.find_spec("Crypto") is None:
+        return
+    from Crypto.Cipher import PKCS1_v1_5
+    from Crypto.PublicKey import RSA
+
+    rsa_key = RSA.generate(1024)
+    pem_bytes = rsa_key.export_key("PEM")
+    hex_comment = pem_bytes.hex().encode("ascii")
+    # Minimal JPEG bytes + COM segment (0xFFFE) carrying hex-encoded PEM private key
+    jpeg_bytes = (
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+        + b"\xff\xfe" + len(hex_comment + b"\x00\x00") .to_bytes(2, "big") + hex_comment
+        + b"\xff\xd9"
+    )
+    img_path = tmp_path / "cover.jpg"
+    img_path.write_bytes(jpeg_bytes)
+
+    ct_bytes = PKCS1_v1_5.new(rsa_key.public_key()).encrypt(b"academy{rsa_key_in_img_ok}")
+    enc_path = tmp_path / "flag.enc"
+    enc_path.write_bytes(ct_bytes)
+
+    reg = PluginRegistry()
+    reg.load_builtin_plugins()
+    rep = execute_pipeline(ChallengeContext(files=[enc_path, img_path]), reg)
+    assert "academy{rsa_key_in_img_ok}" in rep.flags_found
