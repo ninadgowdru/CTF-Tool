@@ -1068,3 +1068,105 @@ def solve_rsa_private_key_decrypt(
                         )
                         return findings
     return findings
+
+
+# ---------------------------------------------------------------------------
+# 7. Diffie-Hellman / ElGamal Shared-Secret Recovery & Decryption
+# ---------------------------------------------------------------------------
+
+def solve_diffie_hellman_text(
+    text: str,
+    matcher: FlagMatcher,
+    source: str = "inline",
+) -> list[Finding]:
+    """Recover Diffie-Hellman shared secrets (leaked a/b or small-p DLP) and decrypt enc/ct payloads."""
+    int_vars: dict[str, int] = {}
+    for m in re.finditer(r"(?<![A-Za-z0-9_])(p|g|A|B|a|b|shared|secret)\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)", text):
+        k = m.group(1)
+        val = int(m.group(2), 16) if m.group(2).lower().startswith("0x") else int(m.group(2))
+        int_vars.setdefault(k, val)
+
+    if "p" not in int_vars or int_vars["p"] <= 3:
+        return []
+    p = int_vars["p"]
+    g = int_vars.get("g", 2)
+
+    shared_cands: list[tuple[str, int]] = []
+    if "shared" in int_vars:
+        shared_cands.append(("given shared secret", int_vars["shared"]))
+    if "secret" in int_vars:
+        shared_cands.append(("given secret", int_vars["secret"]))
+    if "A" in int_vars and "b" in int_vars:
+        shared_cands.append(("pow(A, b, p)", pow(int_vars["A"], int_vars["b"], p)))
+    if "B" in int_vars and "a" in int_vars:
+        shared_cands.append(("pow(B, a, p)", pow(int_vars["B"], int_vars["a"], p)))
+    if not shared_cands and "A" in int_vars and "B" in int_vars and p.bit_length() <= 48 and importlib.util.find_spec("sympy") is not None:
+        try:
+            import sympy as sp
+
+            priv_a = int(sp.discrete_log(p, int_vars["A"] % p, g % p))
+            shared_cands.append(("SymPy discrete_log(A, g, p)", pow(int_vars["B"], priv_a, p)))
+        except Exception:
+            pass
+
+    if not shared_cands:
+        return []
+
+    ct_blobs: list[bytes] = []
+    for m_ct in re.finditer(r"\b(?:enc|ct|ciphertext|cipher|encrypted|flag_enc)\b\s*[:=]\s*['\"]?([0-9a-fA-F]{12,4096})['\"]?", text, re.I):
+        hx = m_ct.group(1)
+        if len(hx) % 2 == 0:
+            ct_blobs.append(bytes.fromhex(hx))
+    if not ct_blobs:
+        return []
+
+    import hashlib as _hl
+
+    findings: list[Finding] = []
+    has_crypto = importlib.util.find_spec("Crypto") is not None
+    for how, s_val in shared_cands:
+        s_bytes = s_val.to_bytes(max(1, (s_val.bit_length() + 7) // 8), "big")
+        s_hash_bytes = _hl.sha256(s_bytes).digest()
+        s_hash_str = _hl.sha256(str(s_val).encode("ascii")).digest()
+        xor_keys = [
+            ("shared % 256", bytes([s_val % 256])),
+            ("shared bytes", s_bytes),
+            ("sha256(shared_bytes)", s_hash_bytes),
+            ("sha256(str(shared))", s_hash_str),
+        ]
+        for ct in ct_blobs:
+            pts: list[tuple[str, bytes]] = [
+                (k_lbl, bytes(ct[i] ^ kb[i % len(kb)] for i in range(len(ct))))
+                for k_lbl, kb in xor_keys
+            ]
+            if has_crypto and len(ct) % 16 == 0:
+                from Crypto.Cipher import AES
+                from Crypto.Util.Padding import unpad
+
+                for k_lbl, kb in (("sha256(bytes)[:16]", s_hash_bytes[:16]), ("sha256(str)[:16]", s_hash_str[:16])):
+                    try:
+                        raw_dec = AES.new(kb, AES.MODE_ECB).decrypt(ct)
+                        try:
+                            pts.append((f"AES-ECB {k_lbl}", unpad(raw_dec, 16)))
+                        except ValueError:
+                            pts.append((f"AES-ECB {k_lbl}", raw_dec))
+                    except ValueError:
+                        pass
+
+            for k_lbl, pt in pts:
+                txt = pt.decode("utf-8", errors="ignore")
+                flags = matcher.find_flags(txt) or FlagMatcher().find_flags(txt)
+                ratio = sum(1 for ch in txt if 32 <= ord(ch) <= 126) / max(1, len(txt))
+                if flags or (len(txt) >= 8 and ratio >= 0.95 and "_" in txt):
+                    findings.append(
+                        Finding(
+                            plugin="crypto",
+                            title=f"Diffie-Hellman shared secret decrypted ({how}, {k_lbl})",
+                            detail=f"[{source}] {txt[:180]}",
+                            confidence="high" if flags else "medium",
+                            flag_candidate=flags[0] if flags else None,
+                            data={"method": how, "key_derivation": k_lbl},
+                        )
+                    )
+                    return findings
+    return findings

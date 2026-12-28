@@ -21,6 +21,7 @@ from ctf_tool.core.models import ChallengeContext, Finding, PluginResult
 from ctf_tool.plugins.base import BasePlugin
 from ctf_tool.plugins.crypto_math import (
     solve_aes_gcm_text,
+    solve_diffie_hellman_text,
     solve_ecc_text,
     solve_lfsr_known_plaintext,
     solve_mt19937_text,
@@ -1688,9 +1689,10 @@ class CryptoPlugin(BasePlugin):
                             )
                         )
 
-            # 2. Hex-encoded XOR check on short hex lines
+            # 2. Hex-encoded XOR check on short hex lines or `enc = <hex>` assignments
             for line in candidates[:20]:
-                cleaned = re.sub(r"\s+", "", line)
+                assign_hx = re.match(r"^\s*(?:enc|ct|ciphertext|cipher|encrypted)\s*[:=]\s*['\"]?([0-9a-fA-F]{8,4096})['\"]?\s*$", line, re.I)
+                cleaned = assign_hx.group(1) if assign_hx else re.sub(r"\s+", "", line)
                 if (
                     4 <= len(cleaned) <= 4096
                     and len(cleaned) % 2 == 0
@@ -1745,6 +1747,7 @@ class CryptoPlugin(BasePlugin):
                 findings.extend(solve_vigenere(blob, matcher))
                 findings.extend(solve_substitution_cipher(blob, matcher, source=source))
             findings.extend(solve_rsa_text(blob, matcher, allow_network=ctx.allow_network, flag_prefix=ctx.flag_prefix))
+            findings.extend(solve_diffie_hellman_text(blob, matcher, source=source))
             findings.extend(solve_utf16_and_mod_ciphers(blob, matcher, flag_prefix=ctx.flag_prefix, source=source))
             findings.extend(solve_symmetric_cipher_params(blob, matcher, extra_blobs=binary_blobs, source=source))
             findings.extend(solve_python_cipher_z3(blob, blob, matcher, source=source))
@@ -1789,6 +1792,7 @@ class CryptoPlugin(BasePlugin):
                 seen_details = {(f.title, f.detail) for f in findings}
                 for fn in (
                     lambda t: solve_rsa_text(t, matcher, allow_network=ctx.allow_network, flag_prefix=ctx.flag_prefix),
+                    lambda t: solve_diffie_hellman_text(t, matcher, source="combined"),
                     lambda t: solve_symmetric_cipher_params(t, matcher, extra_blobs=binary_blobs, source="combined"),
                     lambda t: solve_python_cipher_z3(t, t, matcher, source="combined"),
                     solve_lcg_text,

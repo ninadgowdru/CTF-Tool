@@ -183,3 +183,24 @@ def test_cross_file_jpeg_hex_private_key_decrypts_binary_ciphertext(tmp_path: Pa
     reg.load_builtin_plugins()
     rep = execute_pipeline(ChallengeContext(files=[enc_path, img_path]), reg)
     assert "academy{rsa_key_in_img_ok}" in rep.flags_found
+
+
+def test_diffie_hellman_leaked_exponent_and_placeholder_rejection(tmp_path: Path) -> None:
+    p = (1 << 127) - 1
+    g = 2
+    a = 1234567890123456789
+    b = 9876543210987654321
+    A = pow(g, a, p)
+    shared = pow(A, b, p)
+    flag_ct = bytes(ch ^ (shared % 256) for ch in b"academy{dh_shared_ok}")
+
+    src_py = tmp_path / "encrypt.py"
+    msg_txt = tmp_path / "message.txt"
+    src_py.write_text('flag = b"academy{...}"\n# encrypted via shared % 256\n', encoding="utf-8")
+    msg_txt.write_text(f"g = {g}\np = {p}\nA = {A}\nb = {b}\nenc = {flag_ct.hex()}\n", encoding="utf-8")
+
+    reg = PluginRegistry()
+    reg.load_builtin_plugins()
+    rep = execute_pipeline(ChallengeContext(files=[src_py, msg_txt]), reg)
+    assert "academy{dh_shared_ok}" in rep.flags_found
+    assert "academy{...}" not in rep.flags_found

@@ -257,6 +257,16 @@ def verify_flag_candidate(
             "rejected_reason": "Non-printable inner characters",
         }
 
+    if inner.strip().lower() in {"...", "redacted", "placeholder", "your_flag_here", "flag_here", "example", "xxx", "xxxx", "test"} or re.fullmatch(r"\.{2,}|x{3,}", inner.strip().lower()):
+        return {
+            "flag": candidate,
+            "verified": False,
+            "confidence_score": 0.05,
+            "plugin": finding.plugin,
+            "evidence": finding.title,
+            "rejected_reason": "Template placeholder string",
+        }
+
     if (
         p_low in _CODE_NOISE_PREFIXES
         or inner.startswith(("%", "#"))
